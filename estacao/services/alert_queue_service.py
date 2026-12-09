@@ -110,3 +110,40 @@ def enfileirar_alerta(conn, mensagem, evento=None, *, montar_mensagem_alerta,
             (status, len(usuarios), enfileirados, falhas, evento_id),
         )
     return {"total": len(usuarios), "enfileirados": enfileirados, "falhas": falhas}
+
+
+def atualizar_evento(conn, evento_id):
+    if not evento_id:
+        return
+    totais = conn.execute(
+        """
+        SELECT
+            SUM(CASE WHEN status = 'enviado' THEN 1 ELSE 0 END) AS enviados,
+            SUM(CASE WHEN status = 'falhou' THEN 1 ELSE 0 END) AS falhas,
+            SUM(CASE WHEN status = 'cancelado' THEN 1 ELSE 0 END) AS cancelados,
+            SUM(CASE WHEN status IN ('pendente', 'enviando') THEN 1 ELSE 0 END) AS abertos
+        FROM alertas_fila
+        WHERE evento_id = ?
+        """,
+        (evento_id,),
+    ).fetchone()
+    enviados = int(totais["enviados"] or 0)
+    falhas = int(totais["falhas"] or 0)
+    cancelados = int(totais["cancelados"] or 0)
+    abertos = int(totais["abertos"] or 0)
+    if abertos:
+        status = "processando"
+    elif falhas:
+        status = "concluido_com_falhas"
+    elif cancelados:
+        status = "concluido_com_cancelamentos" if enviados else "cancelado"
+    else:
+        status = "concluido"
+    conn.execute(
+        """
+        UPDATE alertas_eventos
+        SET enviados = ?, falhas = ?, status = ?, atualizado_em = CURRENT_TIMESTAMP
+        WHERE evento_id = ?
+        """,
+        (enviados, falhas, status, evento_id),
+    )

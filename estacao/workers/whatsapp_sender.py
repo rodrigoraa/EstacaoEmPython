@@ -14,6 +14,8 @@ load_dotenv(os.path.join(BASE_DIR, ".env"), encoding="utf-8")
 load_dotenv(encoding="utf-8")
 
 import database
+from services.alert_queue_service import atualizar_evento
+from services.rain_event_alerts import motivo_substituicao
 from services.whatsapp_service import enviar_whatsapp, verificar_prontidao_evolution
 from time_utils import agora_utc, parse_datetime
 from config import env_int, nowcasting_config, numero_alerta_valido
@@ -124,43 +126,6 @@ def registrar_envio_alerta(conn, item, status, erro=None):
     )
 
 
-def atualizar_evento(conn, evento_id):
-    if not evento_id:
-        return
-    totais = conn.execute(
-        """
-        SELECT
-            SUM(CASE WHEN status = 'enviado' THEN 1 ELSE 0 END) AS enviados,
-            SUM(CASE WHEN status = 'falhou' THEN 1 ELSE 0 END) AS falhas,
-            SUM(CASE WHEN status = 'cancelado' THEN 1 ELSE 0 END) AS cancelados,
-            SUM(CASE WHEN status IN ('pendente', 'enviando') THEN 1 ELSE 0 END) AS abertos
-        FROM alertas_fila
-        WHERE evento_id = ?
-        """,
-        (evento_id,),
-    ).fetchone()
-    enviados = int(totais["enviados"] or 0)
-    falhas = int(totais["falhas"] or 0)
-    cancelados = int(totais["cancelados"] or 0)
-    abertos = int(totais["abertos"] or 0)
-    if abertos:
-        status = "processando"
-    elif falhas:
-        status = "concluido_com_falhas"
-    elif cancelados:
-        status = "concluido_com_cancelamentos" if enviados else "cancelado"
-    else:
-        status = "concluido"
-    conn.execute(
-        """
-        UPDATE alertas_eventos
-        SET enviados = ?, falhas = ?, status = ?, atualizado_em = CURRENT_TIMESTAMP
-        WHERE evento_id = ?
-        """,
-        (enviados, falhas, status, evento_id),
-    )
-
-
 def marcar_enviado(conn, item):
     registrar_envio_alerta(conn, item, "enviado")
     conn.execute(
@@ -197,6 +162,10 @@ def erro_e_permanente(erro):
 
 def marcar_falhou(conn, item, erro):
     registrar_envio_alerta(conn, item, "falhou", erro)
+    motivo = motivo_substituicao(conn, item["evento_id"])
+    if motivo:
+        marcar_cancelado(conn, item, motivo)
+        return
     tentativas = int(item["tentativas"] or 0) + 1
     max_tentativas = int(item["max_tentativas"] or MAX_TENTATIVAS)
     permanente = erro_e_permanente(erro)
@@ -357,7 +326,8 @@ def processar_um_envio(retry_failed=False):
         item = reivindicar_proximo_envio(conn, retry_failed=retry_failed)
         if item:
             item = dict(item)
-            motivo = (revalidar_previsao_nowcasting(conn, item)
+            motivo = (motivo_substituicao(conn, item["evento_id"])
+                      or revalidar_previsao_nowcasting(conn, item)
                       or revalidar_destinatario(conn, item))
             if motivo:
                 marcar_cancelado(conn, item, motivo)

@@ -4,14 +4,20 @@ Aplicação Flask em produção para coletar dados públicos da Ambient Weather,
 
 ## Regras meteorológicas preservadas
 
-Os limites oficiais de chuva são:
+Os limites dos alertas de chuva por evento são:
 
 ```text
 CHUVA NÍVEL 1 = 30 mm
 CHUVA NÍVEL 2 = 50 mm
+CHUVA NÍVEL 3 = 75 mm
+CHUVA NÍVEL 4 = 100 mm
 ```
 
-Os demais padrões continuam configuráveis sem alterar esses contratos. A indicação visual de possível tempestade é independente dos alertas de WhatsApp: usa `chuva_rate` atual e rajada atual/recente na mesma janela temporal, com padrões conservadores de 10 mm/h, 60 km/h e 10 minutos.
+O updater soma os incrementos medidos pela estação e encerra o evento após uma hora sem chuva observada. Uma leitura inválida ou uma lacuna superior a dez minutos interrompe a confirmação da pausa. O estado persiste no SQLite entre reinícios e na virada do dia. Na primeira execução, a leitura válida inicial serve de referência para evitar alertas retroativos.
+
+Cada limite gera um aviso por evento. O aviso mais grave substitui os avisos pendentes da mesma chuva. A mensagem indica o horário de início e o volume do evento, com o Total Hoje quando os volumes diferem.
+
+A indicação visual de possível tempestade usa `chuva_rate` atual e rajada atual ou recente na mesma janela temporal. Os padrões são 10 mm/h, 60 km/h e 10 minutos.
 
 ## Arquitetura
 
@@ -140,6 +146,8 @@ Ative `TRUST_PROXY=true` somente quando a aplicação aceitar tráfego exclusiva
 | `TEMPESTADE_JANELA_MINUTOS` | `10` |
 | `ALERTA_CHUVA_NIVEL_1` | `30` mm |
 | `ALERTA_CHUVA_NIVEL_2` | `50` mm |
+| `ALERTA_CHUVA_NIVEL_3` | `75` mm |
+| `ALERTA_CHUVA_NIVEL_4` | `100` mm |
 
 Também permanecem os limites `ALERTA_CALOR_*`, `ALERTA_FRIO_*`, `ALERTA_VENTO_*`, `ALERTA_UMIDADE_*` e `ALERTA_CONFIRMACOES_NIVEL_1` já usados pelo updater.
 
@@ -468,8 +476,7 @@ como um serviço separado do updater Ambient Weather; os intervalos são control
 por `RADAR_POLL_SECONDS`, `REGIONAL_STATIONS_POLL_SECONDS` e
 `NOWCASTING_POLL_SECONDS`. Execute o nowcasting depois que os coletores já tiverem
 gravado dados; ele nunca substitui ou reúne os outros workers em um único processo.
-O updater Ambient Weather legado permanece contínuo e não possui `--once`; os três
-workers novos aceitam `--once` sem alterar os limites existentes de chuva de 30/50 mm.
+O updater Ambient Weather usa execução contínua. Os três workers acima aceitam `--once`.
 
 Gunicorn continua usando:
 

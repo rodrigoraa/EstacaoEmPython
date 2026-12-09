@@ -117,6 +117,7 @@ class AlertasWorkerTest(unittest.TestCase):
             data_referencia="2026-07-19",
             ocorrido_em_local="2026-07-19T12:00:00-04:00",
             validade_alertas=dados["validade_alertas"],
+            chuva_leitura=2.0,
         )
 
     def test_enviar_alerta_enfileira_para_usuario_inscrito(self):

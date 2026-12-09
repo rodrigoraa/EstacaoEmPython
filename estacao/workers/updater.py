@@ -10,7 +10,7 @@ import time
 import json
 import acumulados
 import database
-from services import alert_queue_service
+from services import alert_queue_service, rain_event_alerts
 from acumulados import valor_float
 from persistence import salvar_historico_clima
 from time_utils import agora_local, data_local, parse_datetime
@@ -43,6 +43,8 @@ def configuracao_alertas():
         ),
         "chuva_1": env_float("ALERTA_CHUVA_NIVEL_1", 30),
         "chuva_2": env_float("ALERTA_CHUVA_NIVEL_2", 50),
+        "chuva_3": env_float("ALERTA_CHUVA_NIVEL_3", 75),
+        "chuva_4": env_float("ALERTA_CHUVA_NIVEL_4", 100),
         "umidade_1": env_float("ALERTA_UMIDADE_NIVEL_1", 30),
         "umidade_2": env_float("ALERTA_UMIDADE_NIVEL_2", 20),
         "umidade_rearme": env_float("ALERTA_UMIDADE_REARME", 35),
@@ -508,6 +510,7 @@ def verificar_alertas(
     data_referencia=None,
     ocorrido_em_local=None,
     validade_alertas=None,
+    chuva_leitura=None,
 ):
     estado = carregar_estado()
     hoje = data_referencia or data_local()
@@ -547,9 +550,6 @@ def verificar_alertas(
         "frio",
         (validade.get("temperatura") and temp <= config["frio_1"])
         or (validade.get("sensacao") and sensacao <= config["frio_1"]),
-    )
-    chuva_confirmada = confirmar_nivel_1(
-        estado, "chuva", validade.get("chuva") and chuva_hoje >= config["chuva_1"]
     )
     umidade_confirmada = confirmar_nivel_1(
         estado, "umidade", validade.get("umidade") and umidade <= config["umidade_1"]
@@ -628,14 +628,6 @@ def verificar_alertas(
         config,
     )
 
-    if validade.get("chuva") and chuva_hoje >= config["chuva_2"] and estado["nivel_chuva"] < 2:
-        msg = f"🌧️ *ALERTA CRÍTICO: Chuva Forte!*\nAcumulado de *{chuva_hoje:.1f} mm* hoje."
-        marcar_alerta_enviado(estado, "nivel_chuva", 2, msg, valor=chuva_hoje, unidade="mm", ocorrido_em_local=ocorrido_em_local)
-
-    elif chuva_confirmada and estado["nivel_chuva"] < 1:
-        msg = f"🌧️ *ALERTA: Chuva Forte!*\nAcumulado de *{chuva_hoje:.1f} mm*.\nDirija com cuidado."
-        marcar_alerta_enviado(estado, "nivel_chuva", 1, msg, valor=chuva_hoje, unidade="mm", ocorrido_em_local=ocorrido_em_local)
-
     if validade.get("umidade") and umidade <= config["umidade_2"] and estado["nivel_umidade"] < 2:
         msg = f"🆘 *ALERTA CRÍTICO: Umidade Muito Baixa!*\nAr extremamente seco, registrando apenas *{umidade}%*.\nGrave risco à saúde e alto potencial de incêndios."
         marcar_alerta_enviado(estado, "nivel_umidade", 2, msg, valor=umidade, unidade="%", ocorrido_em_local=ocorrido_em_local)
@@ -643,6 +635,14 @@ def verificar_alertas(
     elif umidade_confirmada and estado["nivel_umidade"] < 1:
         msg = f"💧 *ALERTA: Umidade Baixa!*\nO ar está seco, na faixa de *{umidade}%*."
         marcar_alerta_enviado(estado, "nivel_umidade", 1, msg, valor=umidade, unidade="%", ocorrido_em_local=ocorrido_em_local)
+
+    rain_event_alerts.processar_leitura(
+        chuva_leitura if validade.get("chuva") else None,
+        chuva_hoje,
+        ocorrido_em_local,
+        (config["chuva_1"], config["chuva_2"], config["chuva_3"], config["chuva_4"]),
+        montar_mensagem_alerta,
+    )
 
 def executar():
     log("🔄 Coletando dados da estação")
@@ -661,6 +661,7 @@ def executar():
             return
 
         leitura_bruta_id = dados.get("leitura_bruta_id")
+        chuva_leitura = dados.get("chuva_hoje")
         dados, data_leitura = preparar_dados_novo_dia(dados)
 
         temp = dados["temp"]
@@ -701,6 +702,7 @@ def executar():
             data_referencia=data_leitura,
             ocorrido_em_local=dados.get("station_data_hora_local"),
             validade_alertas=dados.get("validade_alertas"),
+            chuva_leitura=chuva_leitura,
         )
 
         estado = carregar_estado()

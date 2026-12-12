@@ -17,7 +17,11 @@ Se a configuração antiga mantiver `ALERTA_CHUVA_NIVEL_3=100` e o nível 4 tamb
 
 O updater soma os incrementos medidos pela estação e encerra o evento após uma hora sem chuva observada. Uma leitura inválida ou uma lacuna superior a dez minutos interrompe a confirmação da pausa. O estado persiste no SQLite entre reinícios e na virada do dia. Na primeira execução, a leitura válida inicial serve de referência para evitar alertas retroativos.
 
-Cada limite gera um aviso por evento. O aviso mais grave substitui os avisos pendentes da mesma chuva. A mensagem indica o horário de início e o volume do evento, com o Total Hoje quando os volumes diferem.
+Somente o volume da chuva em andamento dispara alertas. Cada nível gera no máximo um aviso por evento. Se uma leitura ultrapassar vários limites, vale o mais alto. Os avisos mais graves substituem os pendentes da mesma chuva. Três chuvas separadas de 40 mm geram três avisos de nível 1, mesmo que o total do dia chegue a 120 mm.
+
+Os boletins de WhatsApp mostram a localização, o volume em milímetros, o início, a duração e o horário local da leitura. O primeiro aviso de outra chuva no mesmo dia destaca “NOVA CHUVA”. O total diário aparece apenas como informação adicional a partir da segunda chuva ou quando o evento atravessa a meia-noite.
+
+Após uma hora confirmada sem novos incrementos, o sistema cancela avisos pendentes do evento encerrado. O boletim “CHUVA ENCERRADA” é enviado uma única vez por evento aos inscritos ainda ativos cujo número teve pelo menos um aviso da mesma chuva marcado como enviado até a confirmação. O término corresponde à última precipitação registrada. A duração exclui a hora de espera. Chuvas abaixo do primeiro limite não geram mensagem de encerramento.
 
 A indicação visual de possível tempestade usa `chuva_rate` atual e rajada atual ou recente na mesma janela temporal. Os padrões são 10 mm/h, 60 km/h e 10 minutos.
 

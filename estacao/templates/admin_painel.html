@@ -569,8 +569,12 @@
                                 <span class="block font-mono text-xs text-slate-500 mt-1">{{ evento.data_hora_exibicao }}</span>
                             </td>
                             <td class="px-4 py-3">
+                                {% if evento.tipo == 'chuva_encerrada' %}
+                                <strong>Chuva encerrada</strong>
+                                {% else %}
                                 <strong>{{ evento.tipo }}</strong>
                                 <span class="block text-xs text-slate-500 mt-1">Nível {{ evento.nivel }}</span>
+                                {% endif %}
                             </td>
                             <td class="px-4 py-3">
                                 <strong>{{ evento.valor if evento.valor is not none else '-' }} {{ evento.unidade or '' }}</strong>

@@ -81,13 +81,13 @@ class AlertasChuvaPorEventoTest(unittest.TestCase):
         self.assertEqual([(a["nivel"], a["valor"]) for a in self.alertas()], [(1, 30)])
         self.leitura(64, 78)
         primeiro, segundo = self.alertas()
-        self.assertNotIn("O total de chuva hoje", primeiro["mensagem"])
-        self.assertIn("começou às 15h03", segundo["mensagem"])
-        self.assertIn("acumula *30 mm*", segundo["mensagem"])
-        self.assertIn("O total de chuva hoje é de *78 mm*", segundo["mensagem"])
+        self.assertNotIn("Acumulado do dia", primeiro["mensagem"])
+        self.assertIn("Início: 15h03", segundo["mensagem"])
+        self.assertIn("*30,0 mm na chuva atual*", segundo["mensagem"])
+        self.assertIn("Acumulado do dia: *78,0 mm*", segundo["mensagem"])
         self.assertEqual(
             self.conn.execute("SELECT COUNT(*) FROM alertas_fila WHERE status = 'pendente'").fetchone()[0],
-            6,
+            3,
         )
 
     def test_primeiro_aviso_mostra_chuva_anterior_mesmo_sem_aviso_anterior(self):
@@ -98,7 +98,7 @@ class AlertasChuvaPorEventoTest(unittest.TestCase):
         self.leitura(61, 40)
         alerta, = self.alertas()
         self.assertEqual(alerta["valor"], 30)
-        self.assertIn("O total de chuva hoje é de *40 mm*", alerta["mensagem"])
+        self.assertIn("Acumulado do dia: *40,0 mm*", alerta["mensagem"])
 
     def test_fila_preserva_envios_em_andamento_e_substitui_os_pendentes(self):
         self.leitura(0, 0)
@@ -146,17 +146,120 @@ class AlertasChuvaPorEventoTest(unittest.TestCase):
         for minuto, total in enumerate((40, 60, 85, 110), start=62):
             self.leitura(minuto, total)
 
-        textos = [a["mensagem"].splitlines() for a in self.alertas()]
-        self.assertEqual(textos, [
-            ["*🟡 Atenção*", "A chuva que começou às 15h02 já acumula *30 mm*.",
-             "O total de chuva hoje é de *40 mm*.", "Fique atento às condições do tempo."],
-            ["*🟠 Alerta*", "A chuva que começou às 15h02 já acumula *50 mm*.",
-             "O total de chuva hoje é de *60 mm*.", "Atenção a possíveis alagamentos."],
-            ["*🔴 Alerta reforçado*", "A chuva que começou às 15h02 já acumula *75 mm*.",
-             "O total de chuva hoje é de *85 mm*.", "Evite áreas de risco e mantenha-se seguro."],
-            ["*🔴 Alerta elevado*", "A chuva que começou às 15h02 já acumula *100 mm*.",
-             "O total de chuva hoje é de *110 mm*.", "Risco de alagamentos. Priorize sua segurança."],
-        ])
+        titulos = [
+            "🟡 *ATENÇÃO | NOVA CHUVA FORTE*",
+            "🟠 *ALERTA | CHUVA INTENSA*",
+            "🔴 *ALERTA GRAVE | CHUVA VOLUMOSA*",
+            "🟣 *ALERTA EXTREMO | CHUVA VOLUMOSA*",
+        ]
+        self.assertEqual([a["mensagem"].splitlines()[0] for a in self.alertas()], titulos)
+        for i, aviso in enumerate(self.alertas()):
+            texto = aviso["mensagem"]
+            self.assertIn(f"*{int(aviso['valor'])},0 mm na chuva atual*", texto)
+            self.assertIn(f"Acumulado do dia: *{int(aviso['valor']) + 10},0 mm*", texto)
+            self.assertIn("Início: 15h02", texto)
+            self.assertIn(f"Atualizado às 15h0{2+i}", texto)
+
+    def encerramentos(self):
+        return self.conn.execute("""
+            SELECT f.nome, f.mensagem FROM alertas_fila f
+            JOIN alertas_eventos e USING (evento_id)
+            WHERE e.tipo = 'chuva_encerrada' ORDER BY f.id
+        """).fetchall()
+
+    def enviar_proximo(self):
+        item = dict(whatsapp_sender.reivindicar_proximo_envio(self.conn))
+        whatsapp_sender.marcar_enviado(self.conn, item)
+        return item
+
+    def test_tres_chuvas_de_40_mm_geram_so_nivel_1_cada_uma(self):
+        self.leitura(0, 0)
+        for i in range(3):
+            inicio = 1 + i * 70
+            total = (i + 1) * 40
+            self.leitura(inicio, total)
+            texto = self.enviar_proximo()["mensagem"]
+            self.assertEqual("NOVA CHUVA FORTE" in texto, i > 0)
+            self.assertEqual("Acumulado do dia" in texto, i > 0)
+            for minuto in range(10, 61, 10):
+                self.leitura(inicio + minuto, total)
+            self.assertEqual(self.enviar_proximo()["evento_tipo"], "chuva_encerrada")
+        self.assertEqual([(a["nivel"], a["valor"]) for a in self.alertas()], [(1, 40)] * 3)
+        self.assertIn("120,0 mm", self.encerramentos()[-1]["mensagem"])
+
+    def test_encerramento_unico_so_para_inscritos_ativos_com_envio(self):
+        self.leitura(0, 0)
+        self.leitura(1, 30.2)
+        a = self.enviar_proximo()
+        self.assertIn("🟡 *ATENÇÃO | CHUVA FORTE*", a["mensagem"])
+        self.assertIn("*30,2 mm acumulados*", a["mensagem"])
+        self.assertNotIn("Ana", a["mensagem"])
+        self.assertEqual(a["mensagem"].count(updater.PUBLIC_BASE_URL), 1)
+        self.enviar_proximo()
+        self.conn.execute("UPDATE usuarios SET receber_whatsapp = 0 WHERE nome = 'Bia'")
+        self.conn.commit()
+        self.leitura(96, 51.3)
+        self.enviar_proximo()
+        self.leitura(97, 52.4)
+        for minuto in (107, 117, 127, 137, 147, 156):
+            self.leitura(minuto, 52.4)
+        self.assertEqual(self.encerramentos(), [])
+        self.leitura(157, 52.4)
+        self.leitura(158, 52.4)
+        aviso, = self.encerramentos()
+        self.assertEqual(aviso["nome"], "Ana")
+        for trecho in ("🟢 *CHUVA ENCERRADA*", "52,4 mm", "Início: 14h01",
+                       "Término: 15h37", "Duração: 1h36", "Atualizado às 16h37"):
+            self.assertIn(trecho, aviso["mensagem"])
+        self.assertEqual(self.enviar_proximo()["evento_tipo"], "chuva_encerrada")
+        self.assertIsNone(whatsapp_sender.reivindicar_proximo_envio(self.conn))
+
+    def test_pausa_interrompida_preserva_horario_da_ultima_chuva(self):
+        self.leitura(0, 0)
+        self.leitura(1, 40)
+        self.enviar_proximo()
+        self.leitura(11, 40, valida=False)
+        for minuto in range(21, 72, 10):
+            self.leitura(minuto, 40)
+        self.assertEqual(self.encerramentos(), [])
+        self.leitura(81, 40)
+        self.assertIn("Término: 14h01", self.encerramentos()[0]["mensagem"])
+
+    def test_encerrar_e_reabrir_na_mesma_leitura_sem_misturar_eventos(self):
+        self.leitura(0, 0)
+        self.leitura(1, 30)
+        self.enviar_proximo()
+        for minuto in range(11, 61, 10):
+            self.leitura(minuto, 30)
+        self.leitura(61, 60)
+        self.assertEqual(self.enviar_proximo()["evento_tipo"], "chuva_encerrada")
+        novo = self.enviar_proximo()
+        self.assertIn("NOVA CHUVA FORTE", novo["mensagem"])
+        self.assertIn("30,0 mm na chuva atual", novo["mensagem"])
+        self.assertIn("Acumulado do dia: *60,0 mm*", novo["mensagem"])
+        self.assertEqual(novo["evento_nivel"], 1)
+
+    def test_encerramento_apos_meia_noite_nao_reinicia_niveis(self):
+        self.inicio = self.inicio.replace(hour=23, minute=40)
+        self.leitura(0, 0)
+        self.leitura(1, 30)
+        self.enviar_proximo()
+        for minuto in range(11, 62, 10):
+            self.leitura(minuto, 30 if minuto < 20 else 0)
+        aviso, = self.encerramentos()
+        self.assertIn("Término: 23h41 de 19/07", aviso["mensagem"])
+        self.assertIn("Atualizado às 00h41", aviso["mensagem"])
+        self.leitura(62, 30)
+        self.assertNotIn("NOVA CHUVA", self.alertas()[-1]["mensagem"])
+        self.assertEqual([a["nivel"] for a in self.alertas()], [1, 1])
+
+    def test_quatro_chuvas_de_25_sem_alertas_ou_encerramentos(self):
+        self.leitura(0, 0)
+        for i in range(4):
+            for minuto in range(0, 61, 10):
+                self.leitura(1 + 70 * i + minuto, 25 * (i + 1))
+        self.assertEqual(self.alertas(), [])
+        self.assertEqual(self.encerramentos(), [])
 
     def test_salto_direto_envia_apenas_alerta_de_100_mm(self):
         self.leitura(0, 0)
@@ -182,7 +285,7 @@ class AlertasChuvaPorEventoTest(unittest.TestCase):
         primeiro, critico = self.alertas()
         self.assertEqual((primeiro["nivel"], critico["nivel"], critico["valor"]), (1, 2, 50))
         self.assertIn("23h58 de 19/07", critico["mensagem"])
-        self.assertIn("O total de chuva hoje é de *2 mm*", critico["mensagem"])
+        self.assertIn("Acumulado do dia: *2,0 mm*", critico["mensagem"])
 
     def test_oscilacao_para_baixo_no_contador_nao_vira_chuva_extrema(self):
         self.leitura(0, 0)

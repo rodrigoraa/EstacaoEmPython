@@ -36,7 +36,8 @@ def enfileirar_alerta_usuario(
 
 
 def enfileirar_alerta(conn, mensagem, evento=None, *, montar_mensagem_alerta,
-                      enfileirar_alerta_usuario=enfileirar_alerta_usuario, atomico=True):
+                      enfileirar_alerta_usuario=enfileirar_alerta_usuario, atomico=True,
+                      destinatarios_permitidos=None):
     enfileirados = falhas = 0
     evento_id = evento.get("evento_id") if evento else None
     if evento:
@@ -80,6 +81,8 @@ def enfileirar_alerta(conn, mensagem, evento=None, *, montar_mensagem_alerta,
 
     for usuario in usuarios:
         telefone = telefone_com_codigo_pais(usuario["telefone"])
+        if destinatarios_permitidos is not None and (usuario["id"], telefone) not in destinatarios_permitidos:
+            continue
         mensagem_final = montar_mensagem_alerta(usuario, mensagem)
 
         try:
@@ -107,9 +110,9 @@ def enfileirar_alerta(conn, mensagem, evento=None, *, montar_mensagem_alerta,
                 falhas = ?, atualizado_em = CURRENT_TIMESTAMP
             WHERE evento_id = ?
             """,
-            (status, len(usuarios), enfileirados, falhas, evento_id),
+            (status, enfileirados + falhas, enfileirados, falhas, evento_id),
         )
-    return {"total": len(usuarios), "enfileirados": enfileirados, "falhas": falhas}
+    return {"total": enfileirados + falhas, "enfileirados": enfileirados, "falhas": falhas}
 
 
 def atualizar_evento(conn, evento_id):

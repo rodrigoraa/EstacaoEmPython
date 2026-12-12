@@ -649,7 +649,7 @@ def verificar_alertas(
         chuva_hoje,
         ocorrido_em_local,
         (config["chuva_1"], config["chuva_2"], config["chuva_3"], config["chuva_4"]),
-        montar_mensagem_alerta,
+        PUBLIC_BASE_URL,
     )
 
 def executar():

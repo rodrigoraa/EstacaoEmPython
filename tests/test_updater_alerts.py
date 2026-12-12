@@ -52,6 +52,7 @@ class AlertasWorkerTest(unittest.TestCase):
             "ALERTA_CHUVA_NIVEL_1": "30",
             "ALERTA_CHUVA_NIVEL_2": "50",
             "ALERTA_CHUVA_NIVEL_3": None,
+            "ALERTA_CHUVA_NIVEL_4": None,
         }.items():
             anterior = os.environ.get(chave)
             if anterior is None:
@@ -96,7 +97,7 @@ class AlertasWorkerTest(unittest.TestCase):
         conn.close()
         return eventos, fila
 
-    def test_chuva_abaixo_de_100_preserva_limites_de_30_e_50(self):
+    def test_chuva_abaixo_de_75_preserva_limites_de_30_e_50(self):
         self.preparar_alertas_chuva()
 
         for acumulado, niveis in (
@@ -104,7 +105,7 @@ class AlertasWorkerTest(unittest.TestCase):
             (30.0, [1]),
             (49.9, [1]),
             (50.0, [1, 2]),
-            (99.9, [1, 2]),
+            (74.9, [1, 2]),
         ):
             with self.subTest(acumulado=acumulado):
                 self.verificar_chuva(acumulado)
@@ -112,7 +113,27 @@ class AlertasWorkerTest(unittest.TestCase):
                 self.assertEqual([evento["nivel"] for evento in eventos], niveis)
                 self.assertEqual(len(fila), len(niveis))
 
-    def test_chuva_100_enfileira_nivel_3_imediato_apos_50(self):
+    def test_chuva_75_imediata_sem_repetir_ate_100(self):
+        self.preparar_alertas_chuva()
+        os.environ["ALERTA_CHUVA_NIVEL_3"] = "100"
+        for mm in (50, 75, 75, 99.9, 100):
+            self.verificar_chuva(mm)
+        eventos, fila = self.consultar_alertas_chuva()
+        self.assertEqual([e["nivel"] for e in eventos], [2, 3, 4])
+        self.assertIn("75.0 mm", fila[1]["mensagem"])
+        self.assertEqual([f["status"] for f in fila], ["substituido", "substituido", "pendente"])
+
+    def test_chuva_extrema_legada_nao_repete_no_mesmo_dia(self):
+        self.preparar_alertas_chuva()
+        self.updater.salvar_estado({"data": "2026-07-19", "nivel_chuva": 3})
+        self.verificar_chuva(110)
+        self.assertEqual(self.consultar_alertas_chuva(), ([], []))
+        self.verificar_chuva(75, data="2026-07-20")
+        self.verificar_chuva(100, data="2026-07-20")
+        eventos, _ = self.consultar_alertas_chuva()
+        self.assertEqual([e["nivel"] for e in eventos], [3, 4])
+
+    def test_chuva_100_enfileira_nivel_4_imediato_apos_50(self):
         self.preparar_alertas_chuva()
         os.environ["ALERTA_CONFIRMACOES_NIVEL_1"] = "3"
 
@@ -120,9 +141,9 @@ class AlertasWorkerTest(unittest.TestCase):
         self.verificar_chuva(100.0)
 
         eventos, fila = self.consultar_alertas_chuva()
-        self.assertEqual([evento["nivel"] for evento in eventos], [2, 3])
+        self.assertEqual([evento["nivel"] for evento in eventos], [2, 4])
         self.assertEqual([alerta["prioridade"] for alerta in fila], [80, 100])
-        self.assertEqual(eventos[-1]["evento_id"], "2026-07-19:chuva:3:0")
+        self.assertEqual(eventos[-1]["evento_id"], "2026-07-19:chuva:4:0")
         self.assertEqual(eventos[-1]["valor"], 100.0)
         self.assertEqual(eventos[-1]["unidade"], "mm")
         self.assertEqual(
@@ -131,20 +152,20 @@ class AlertasWorkerTest(unittest.TestCase):
         self.assertIn("ALERTA EXTREMO", fila[-1]["mensagem"])
         self.assertIn("Chuva Muito Forte", fila[-1]["mensagem"])
         self.assertIn("100.0 mm", fila[-1]["mensagem"])
-        self.assertEqual(self.database.obter_estado_alertas()["nivel_chuva"], 3)
+        self.assertEqual(self.database.obter_estado_alertas()["nivel_chuva"], 4)
 
-    def test_chuva_salto_acima_de_100_enfileira_apenas_nivel_3(self):
+    def test_chuva_salto_acima_de_100_enfileira_apenas_nivel_4(self):
         self.preparar_alertas_chuva()
 
         self.verificar_chuva(123.4)
 
         eventos, fila = self.consultar_alertas_chuva()
-        self.assertEqual([evento["nivel"] for evento in eventos], [3])
+        self.assertEqual([evento["nivel"] for evento in eventos], [4])
         self.assertEqual(len(fila), 1)
         self.assertEqual(fila[0]["prioridade"], 100)
         self.assertIn("123.4 mm", fila[0]["mensagem"])
 
-    def test_chuva_nivel_3_nao_duplica_apos_polls_e_reinicio(self):
+    def test_chuva_nivel_4_nao_duplica_apos_polls_e_reinicio(self):
         self.preparar_alertas_chuva()
 
         self.verificar_chuva(100.0)
@@ -154,24 +175,24 @@ class AlertasWorkerTest(unittest.TestCase):
         self.verificar_chuva(120.0)
 
         eventos, fila = self.consultar_alertas_chuva()
-        self.assertEqual([evento["nivel"] for evento in eventos], [3])
+        self.assertEqual([evento["nivel"] for evento in eventos], [4])
         self.assertEqual(len(fila), 1)
-        self.assertEqual(self.updater.carregar_estado()["nivel_chuva"], 3)
+        self.assertEqual(self.updater.carregar_estado()["nivel_chuva"], 4)
         estado_arquivo = json.loads(Path(self.updater.STATE_FILE).read_text())
-        self.assertEqual(estado_arquivo["nivel_chuva"], 3)
+        self.assertEqual(estado_arquivo["nivel_chuva"], 4)
 
-    def test_chuva_nivel_3_nao_rebaixa_apos_queda_do_acumulado(self):
+    def test_chuva_nivel_4_nao_rebaixa_apos_queda_do_acumulado(self):
         self.preparar_alertas_chuva()
 
         for acumulado in (100.0, 49.0, 30.0, 99.9, 100.0):
             self.verificar_chuva(acumulado)
 
         eventos, fila = self.consultar_alertas_chuva()
-        self.assertEqual([evento["nivel"] for evento in eventos], [3])
+        self.assertEqual([evento["nivel"] for evento in eventos], [4])
         self.assertEqual(len(fila), 1)
-        self.assertEqual(self.database.obter_estado_alertas()["nivel_chuva"], 3)
+        self.assertEqual(self.database.obter_estado_alertas()["nivel_chuva"], 4)
 
-    def test_chuva_nivel_3_reinicia_no_dia_seguinte(self):
+    def test_chuva_nivel_4_reinicia_no_dia_seguinte(self):
         self.preparar_alertas_chuva()
 
         self.verificar_chuva(100.0)
@@ -182,27 +203,27 @@ class AlertasWorkerTest(unittest.TestCase):
         eventos, fila = self.consultar_alertas_chuva()
         self.assertEqual(
             [(evento["data_referencia"], evento["nivel"]) for evento in eventos],
-            [("2026-07-19", 3), ("2026-07-20", 3)],
+            [("2026-07-19", 4), ("2026-07-20", 4)],
         )
         self.assertEqual(len(fila), 2)
         self.assertEqual(self.updater.carregar_estado()["data"], "2026-07-20")
-        self.assertEqual(self.updater.carregar_estado()["nivel_chuva"], 3)
+        self.assertEqual(self.updater.carregar_estado()["nivel_chuva"], 4)
 
-    def test_chuva_nivel_3_respeita_limite_configurado(self):
+    def test_chuva_nivel_4_respeita_limite_configurado(self):
         self.preparar_alertas_chuva()
-        os.environ["ALERTA_CHUVA_NIVEL_3"] = "120"
+        os.environ["ALERTA_CHUVA_NIVEL_4"] = "120"
 
         self.verificar_chuva(119.9)
         eventos, _ = self.consultar_alertas_chuva()
-        self.assertEqual([evento["nivel"] for evento in eventos], [2])
+        self.assertEqual([evento["nivel"] for evento in eventos], [3])
         self.verificar_chuva(120.0)
 
         eventos, fila = self.consultar_alertas_chuva()
-        self.assertEqual([evento["nivel"] for evento in eventos], [2, 3])
+        self.assertEqual([evento["nivel"] for evento in eventos], [3, 4])
         self.assertEqual(fila[-1]["prioridade"], 100)
         self.assertIn("120.0 mm", fila[-1]["mensagem"])
 
-    def test_chuva_invalida_nao_enfileira_nivel_3(self):
+    def test_chuva_invalida_nao_enfileira_nivel_4(self):
         self.preparar_alertas_chuva()
 
         self.verificar_chuva(180.0, valida=False)
@@ -215,7 +236,7 @@ class AlertasWorkerTest(unittest.TestCase):
         self.verificar_chuva(180.0)
 
         eventos, fila = self.consultar_alertas_chuva()
-        self.assertEqual([evento["nivel"] for evento in eventos], [3])
+        self.assertEqual([evento["nivel"] for evento in eventos], [4])
         self.assertEqual(len(fila), 1)
 
     def test_executar_persiste_antes_de_processar_alertas(self):

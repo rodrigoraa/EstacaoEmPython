@@ -28,6 +28,11 @@ INTERVALO = 15
 
 
 def configuracao_alertas():
+    chuva_3 = env_float("ALERTA_CHUVA_NIVEL_3", 75)
+    chuva_4 = env_float("ALERTA_CHUVA_NIVEL_4", 100)
+    # Antes da inclusão de 75 mm, o nível 3 era o extremo.
+    if not os.getenv("ALERTA_CHUVA_NIVEL_4") and chuva_3 >= 100:
+        chuva_3, chuva_4 = 75, chuva_3
     return {
         "calor_1": env_float("ALERTA_CALOR_NIVEL_1", 35),
         "calor_2": env_float("ALERTA_CALOR_NIVEL_2", 40),
@@ -44,7 +49,8 @@ def configuracao_alertas():
         ),
         "chuva_1": env_float("ALERTA_CHUVA_NIVEL_1", 30),
         "chuva_2": env_float("ALERTA_CHUVA_NIVEL_2", 50),
-        "chuva_3": env_float("ALERTA_CHUVA_NIVEL_3", 100),
+        "chuva_3": chuva_3,
+        "chuva_4": chuva_4,
         "umidade_1": env_float("ALERTA_UMIDADE_NIVEL_1", 30),
         "umidade_2": env_float("ALERTA_UMIDADE_NIVEL_2", 20),
         "umidade_rearme": env_float("ALERTA_UMIDADE_REARME", 35),
@@ -65,6 +71,7 @@ def estado_alertas_padrao(data=""):
         "nivel_frio": 0,
         "nivel_vento": 0,
         "nivel_chuva": 0,
+        "chuva_extrema_legada": False,
         "nivel_umidade": 0,
         "rajada_max_nuvem": 0.0,
         "vento_ultima_max_nuvem": None,
@@ -92,6 +99,8 @@ def normalizar_estado_alertas(estado):
     if not isinstance(estado, dict):
         return padrao
 
+    # Manter o ID original para reparar filas incompletas até a virada do dia.
+    estado.setdefault("chuva_extrema_legada", estado.get("nivel_chuva") == 3)
     for chave, valor in padrao.items():
         if chave not in estado:
             estado[chave] = valor
@@ -813,8 +822,12 @@ def verificar_alertas(
         config,
     )
 
-    if validade.get("chuva") and chuva_hoje >= config["chuva_3"] and estado["nivel_chuva"] < 3:
+    if validade.get("chuva") and chuva_hoje >= config["chuva_4"] and estado["nivel_chuva"] < 4 and not estado["chuva_extrema_legada"]:
         msg = f"🌧️ *ALERTA EXTREMO: Chuva Muito Forte!*\nAcumulado de *{chuva_hoje:.1f} mm* hoje."
+        marcar_alerta_enviado(estado, "nivel_chuva", 4, msg, valor=chuva_hoje, unidade="mm", ocorrido_em_local=ocorrido_em_local)
+
+    elif validade.get("chuva") and chuva_hoje >= config["chuva_3"] and estado["nivel_chuva"] < 3:
+        msg = f"🌧️ *ALERTA CRÍTICO: Chuva Intensa!*\nAcumulado de *{chuva_hoje:.1f} mm* hoje."
         marcar_alerta_enviado(estado, "nivel_chuva", 3, msg, valor=chuva_hoje, unidade="mm", ocorrido_em_local=ocorrido_em_local)
 
     elif validade.get("chuva") and chuva_hoje >= config["chuva_2"] and estado["nivel_chuva"] < 2:

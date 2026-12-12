@@ -137,7 +137,7 @@ class AlertCampaignsTest(unittest.TestCase):
             ("frio", "temperatura", "temp", (12.4, 5, 2)),
             ("vento", "vento", "rajada", (40, 70, 100)),
             ("umidade", "umidade", "umidade", (30, 20)),
-            ("chuva", "chuva", "chuva", (30, 50, 100)),
+            ("chuva", "chuva", "chuva", (30, 50, 75, 100)),
         )
         with mock.patch.dict(os.environ, {"ALERTA_CONFIRMACOES_NIVEL_1": "2", "ALERTA_VENTO_JANELA_MINUTOS": "0"}):
             for tipo, validade, campo, valores in casos:

@@ -9,12 +9,13 @@ Os limites oficiais de chuva são:
 ```text
 CHUVA NÍVEL 1 = 30 mm
 CHUVA NÍVEL 2 = 50 mm
-CHUVA NÍVEL 3 = 100 mm
+CHUVA NÍVEL 3 = 75 mm
+CHUVA NÍVEL 4 = 100 mm
 ```
 
-Ao atingir 100 mm de acumulado diário válido, o updater enfileira imediatamente o alerta extremo de chuva muito forte, uma vez por dia. Uma primeira leitura já nesse patamar gera apenas o nível 3; leituras posteriores menores não reduzem o nível, e o controle reinicia no próximo dia da estação. O aviso informa o acumulado observado, sem acrescentar previsão.
+Aos 75 mm, o sistema avisa sobre chuva intensa. Ao atingir 100 mm de acumulado diário válido, o updater enfileira imediatamente o alerta extremo de chuva muito forte, uma vez por dia. Uma primeira leitura já nesse patamar gera apenas o nível 4; leituras posteriores menores não reduzem o nível, e o controle reinicia no próximo dia da estação. O aviso informa o acumulado observado, sem acrescentar previsão.
 
-Cada nível de chuva inicia uma nova distribuição para todos os inscritos ativos, inclusive quem já recebeu um nível anterior. Se o acumulado passar de 30 para 50 mm durante o envio, a campanha de 30 mm é encerrada: todos os seus avisos ainda pendentes são marcados como substituídos, e o aviso de 50 mm é enviado para todos novamente. Aos 100 mm ocorre a mesma escalada, encerrando os pendentes de 30 e 50 mm daquele dia.
+Cada nível de chuva inicia uma nova distribuição para todos os inscritos ativos, inclusive quem já recebeu um nível anterior. Se o acumulado passar de 30 para 50 mm durante o envio, a campanha de 30 mm é encerrada: todos os seus avisos ainda pendentes são marcados como substituídos, e o aviso de 50 mm é enviado para todos novamente. Aos 75 e 100 mm, cada nova campanha substitui os avisos pendentes dos níveis inferiores daquele dia.
 
 A campanha inferior não é retomada em caso de falha ao enfileirar ou enviar o nível superior; essas falhas exigem tratar o nível atual. O histórico de entregas permanece no banco, e o painel contabiliza as substituições. Uma mensagem já entregue à API do WhatsApp pode terminar de ser enviada, pois não é possível recolhê-la.
 
@@ -22,7 +23,7 @@ A mesma substituição vale para calor, frio, vento e baixa umidade: um nível s
 
 Falhas ao colocar destinatários na fila são reparadas na próxima leitura processada enquanto a ocorrência continua ativa, sem duplicar linhas existentes. O reparo usa a mensagem, valor e horário do evento original, somente no maior nível atual. O nível detectado continua registrado mesmo quando o enfileiramento falha, preservando o rearme correto.
 
-Após a atualização, o novo nível é avaliado na próxima leitura válida com acumulado igual ou superior a 100 mm (ou ao limite configurado). Campanhas manuais fora dos eventos automáticos não são deduplicadas automaticamente: se a atualização ocorrer após um envio manual no mesmo dia e a estação ainda registrar esse acumulado, poderá ser gerado um aviso automático adicional.
+Na atualização, o nível 3 antigo já registrado continua valendo como extremo até a virada do dia. Sem `ALERTA_CHUVA_NIVEL_4`, um limite antigo de nível 3 igual ou superior a 100 mm passa a valer para o nível 4 e o nível 3 assume 75 mm. Para personalizar os dois limites, defina ambos em ordem crescente. Campanhas manuais fora dos eventos automáticos não são deduplicadas automaticamente: se a atualização ocorrer após um envio manual no mesmo dia e a estação ainda registrar esse acumulado, poderá ser gerado um aviso automático adicional.
 
 Os demais padrões continuam configuráveis sem alterar esses contratos. A indicação visual de possível tempestade é independente dos alertas de WhatsApp: usa `chuva_rate` atual e rajada atual/recente na mesma janela temporal, com padrões conservadores de 10 mm/h, 60 km/h e 10 minutos.
 
@@ -153,7 +154,8 @@ Ative `TRUST_PROXY=true` somente quando a aplicação aceitar tráfego exclusiva
 | `TEMPESTADE_JANELA_MINUTOS` | `10` |
 | `ALERTA_CHUVA_NIVEL_1` | `30` mm |
 | `ALERTA_CHUVA_NIVEL_2` | `50` mm |
-| `ALERTA_CHUVA_NIVEL_3` | `100` mm |
+| `ALERTA_CHUVA_NIVEL_3` | `75` mm |
+| `ALERTA_CHUVA_NIVEL_4` | `100` mm |
 
 Também permanecem os limites `ALERTA_CALOR_*`, `ALERTA_FRIO_*`, `ALERTA_VENTO_*`, `ALERTA_UMIDADE_*` e `ALERTA_CONFIRMACOES_NIVEL_1` já usados pelo updater.
 
@@ -467,7 +469,7 @@ por `RADAR_POLL_SECONDS`, `REGIONAL_STATIONS_POLL_SECONDS` e
 `NOWCASTING_POLL_SECONDS`. Execute o nowcasting depois que os coletores já tiverem
 gravado dados; ele nunca substitui ou reúne os outros workers em um único processo.
 O updater Ambient Weather legado permanece contínuo e não possui `--once`; os três
-workers novos aceitam `--once` sem alterar os limites de chuva de 30/50/100 mm.
+workers novos aceitam `--once` sem alterar os limites de chuva de 30/50/75/100 mm.
 
 Gunicorn continua usando:
 

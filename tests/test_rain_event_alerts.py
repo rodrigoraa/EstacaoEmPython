@@ -50,6 +50,27 @@ class AlertasChuvaPorEventoTest(unittest.TestCase):
             "SELECT nivel, valor, mensagem FROM alertas_eventos WHERE tipo = 'chuva' ORDER BY id"
         ).fetchall()
 
+    def test_limite_antigo_de_100_nao_suprime_aviso_de_75(self):
+        os.environ["ALERTA_CHUVA_NIVEL_3"] = "100"
+        for minuto, volume in enumerate((0, 30, 50, 74.9, 75, 75.2, 80)):
+            self.leitura(minuto, volume)
+        self.assertEqual([(a["nivel"], a["valor"]) for a in self.alertas()], [
+            (1, 30), (2, 50), (3, 75),
+        ])
+        aviso = whatsapp_sender.reivindicar_proximo_envio(self.conn)
+        self.assertEqual(aviso["evento_nivel"], 3)
+        self.leitura(8, 100)
+        self.assertEqual([a["nivel"] for a in self.alertas()], [1, 2, 3, 4])
+
+    def test_limites_personalizados_distintos_sao_preservados(self):
+        os.environ["ALERTA_CHUVA_NIVEL_3"] = "100"
+        os.environ["ALERTA_CHUVA_NIVEL_4"] = "120"
+        for minuto, volume in enumerate((0, 50, 75, 100, 120)):
+            self.leitura(minuto, volume)
+        self.assertEqual([(a["nivel"], a["valor"]) for a in self.alertas()], [
+            (2, 50), (3, 100), (4, 120),
+        ])
+
     def test_total_diario_de_50_mm_nao_dispara_critico_entre_duas_chuvas(self):
         self.leitura(0, 0)
         self.leitura(1, 30)

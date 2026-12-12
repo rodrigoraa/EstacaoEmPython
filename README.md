@@ -13,6 +13,8 @@ CHUVA NÍVEL 3 = 75 mm
 CHUVA NÍVEL 4 = 100 mm
 ```
 
+Se a configuração antiga mantiver `ALERTA_CHUVA_NIVEL_3=100` e o nível 4 também valer 100 mm (inclusive por padrão), o updater usa 75 mm no nível 3 quando o nível 2 está abaixo de 75 mm. Limites personalizados em ordem crescente são preservados. O log de inicialização mostra os quatro limites efetivos.
+
 O updater soma os incrementos medidos pela estação e encerra o evento após uma hora sem chuva observada. Uma leitura inválida ou uma lacuna superior a dez minutos interrompe a confirmação da pausa. O estado persiste no SQLite entre reinícios e na virada do dia. Na primeira execução, a leitura válida inicial serve de referência para evitar alertas retroativos.
 
 Cada limite gera um aviso por evento. O aviso mais grave substitui os avisos pendentes da mesma chuva. A mensagem indica o horário de início e o volume do evento, com o Total Hoje quando os volumes diferem.

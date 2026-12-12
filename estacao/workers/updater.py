@@ -27,6 +27,14 @@ INTERVALO = 15
 
 
 def configuracao_alertas():
+    chuva_2 = env_float("ALERTA_CHUVA_NIVEL_2", 50)
+    chuva_3 = env_float("ALERTA_CHUVA_NIVEL_3", 75)
+    chuva_4 = env_float("ALERTA_CHUVA_NIVEL_4", 100)
+    # Na configuração antiga, 100 mm era o nível 3. Com dois limites
+    # iguais, a seleção do maior nível tornaria o aviso de 75 mm inalcançável.
+    if chuva_2 < 75 and chuva_3 == chuva_4 == 100:
+        chuva_3 = 75
+
     return {
         "calor_1": env_float("ALERTA_CALOR_NIVEL_1", 35),
         "calor_2": env_float("ALERTA_CALOR_NIVEL_2", 40),
@@ -42,9 +50,9 @@ def configuracao_alertas():
             0, env_float("ALERTA_VENTO_JANELA_MINUTOS", 3)
         ),
         "chuva_1": env_float("ALERTA_CHUVA_NIVEL_1", 30),
-        "chuva_2": env_float("ALERTA_CHUVA_NIVEL_2", 50),
-        "chuva_3": env_float("ALERTA_CHUVA_NIVEL_3", 75),
-        "chuva_4": env_float("ALERTA_CHUVA_NIVEL_4", 100),
+        "chuva_2": chuva_2,
+        "chuva_3": chuva_3,
+        "chuva_4": chuva_4,
         "umidade_1": env_float("ALERTA_UMIDADE_NIVEL_1", 30),
         "umidade_2": env_float("ALERTA_UMIDADE_NIVEL_2", 20),
         "umidade_rearme": env_float("ALERTA_UMIDADE_REARME", 35),
@@ -786,6 +794,8 @@ def salvar_resumo_diario_banco(data_ontem_str):
 if __name__ == "__main__":
     configurar_logging()
     log("🚀 Updater iniciado")
+    config = configuracao_alertas()
+    logger.info("Limites de chuva por evento (mm): %s", [config[f"chuva_{i}"] for i in range(1, 5)])
     while True:
         executar()
         time.sleep(INTERVALO)

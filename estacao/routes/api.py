@@ -570,6 +570,31 @@ def api_recordes_mes():
         }
     )
 
+def _resumo_parcial_hoje(conn, hoje):
+    """Calcula a parcial com as leituras da estação, sem gravar o fechamento."""
+    return conn.execute(
+        """
+        WITH leituras AS (
+            SELECT strftime('%d', :hoje) AS dia,
+                   MAX(chuva_hoje) AS chuva, MAX(vento_rajada) AS rajada,
+                   MIN(temp) AS temp_min, MAX(temp) AS temp_max, ROUND(AVG(temp), 1) AS temp_media,
+                   MIN(umidade) AS umidade_min, MAX(umidade) AS umidade_max,
+                   MAX(uv) AS uv_max, MIN(pressao) AS pressao_min, MAX(pressao) AS pressao_max
+            FROM historico_clima
+            WHERE ((data_hora_local >= :hoje AND data_hora_local < date(:hoje, '+1 day'))
+                OR (data_hora_local IS NULL AND data_hora >= :hoje AND data_hora < date(:hoje, '+1 day')))
+              AND (station_data_hora_local IS NULL OR substr(station_data_hora_local, 1, 10) = :hoje)
+            GROUP BY dia
+        )
+        SELECT l.*, COALESCE(a.chuva_total_corrigida, l.chuva) AS chuva_total,
+               MAX(COALESCE(a.rajada_max_corrigida, 0), COALESCE(l.rajada, 0)) AS vento_rajada_max
+        FROM leituras l
+        LEFT JOIN acumulados_diarios a ON a.data = :hoje
+        """,
+        {"hoje": hoje},
+    ).fetchone()
+
+
 @api_routes.route("/api/historico_consulta")
 def api_historico_consulta():
     ano = request.args.get("ano")
@@ -606,20 +631,29 @@ def api_historico_consulta():
     min_temp = None
     max_vento = 0.0
 
-    conn = database.get_db()
-    linhas = conn.execute(
-        """
-        SELECT 
-            strftime('%d', data) as dia,
-            chuva_total, temp_min, temp_max, temp_media,
-            umidade_min, umidade_max, vento_rajada_max, 
-            uv_max, pressao_min, pressao_max
-        FROM historico_diario
-        WHERE strftime('%Y', data) = ? AND strftime('%m', data) = ?
-        """,
-        (ano, mes),
-    ).fetchall()
-    conn.close()
+    hoje = data_local()
+    mes_consulta = f"{ano_int:04d}-{mes_int:02d}"
+    dia_parcial = None
+    conn = database.get_db_readonly()
+    try:
+        linhas = conn.execute(
+            """
+            SELECT strftime('%d', data) AS dia,
+                   chuva_total, temp_min, temp_max, temp_media,
+                   umidade_min, umidade_max, vento_rajada_max,
+                   uv_max, pressao_min, pressao_max
+            FROM historico_diario
+            WHERE data BETWEEN ? AND ?
+            """,
+            (f"{mes_consulta}-01", f"{mes_consulta}-{num_dias}"),
+        ).fetchall()
+        if hoje[:7] == mes_consulta and not any(row["dia"] == hoje[8:] for row in linhas):
+            parcial = _resumo_parcial_hoje(conn, hoje)
+            if parcial is not None:
+                linhas.append(parcial)
+                dia_parcial = int(parcial["dia"])
+    finally:
+        conn.close()
 
     for row in linhas:
         dia_idx = int(row["dia"]) - 1
@@ -662,6 +696,7 @@ def api_historico_consulta():
     return jsonify(
         {
             "dias": dias_lista,
+            "dia_parcial": dia_parcial,
             "chuva": chuva_lista,
             "temp_max": temp_max_lista,
             "temp_min": temp_min_lista,

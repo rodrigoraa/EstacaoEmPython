@@ -251,6 +251,76 @@ class AcumuladosDiariosTest(unittest.TestCase):
         self.assertEqual(dados["alertas"], {"chuva": False, "vento": False, "calor": False, "frio": False})
         self.assertEqual((dados["chuva_hoje"], dados["vento_rajada_max"]), (100, 91.7))
 
+    def consultar_historico(self, hoje):
+        app = Flask(__name__)
+        app.register_blueprint(self.api_module.api_routes)
+        with mock.patch.object(self.api_module, "data_local", return_value=hoje):
+            resposta = app.test_client().get("/api/historico_consulta?ano=2026&mes=12")
+        self.assertEqual(resposta.status_code, 200)
+        return resposta.get_json()
+
+    def test_historico_inclui_parcial_corrigida_sem_gravar_resumo(self):
+        with closing(self.abrir_banco()) as conn:
+            conn.execute("""
+                INSERT INTO historico_diario (data, chuva_total, temp_min, temp_max, vento_rajada_max)
+                VALUES ('2026-12-14', 248.2, 20, 30, 50)
+            """)
+            conn.executemany("""
+                INSERT INTO historico_clima
+                    (data_hora_local, temp, umidade, pressao, uv, vento_rajada, chuva_hoje)
+                VALUES (?, ?, ?, ?, ?, ?, ?)
+            """, [
+                ("2026-12-14T23:59:59-04:00", 40, 10, 900, 12, 150, 200),
+                ("2026-12-15T00:00:00-04:00", 18, 90, 1000, 0, 40, 80),
+                ("2026-12-15T12:00:00-04:00", 33, 55, 1010, 8, 60, 20.8),
+            ])
+            conn.execute("""
+                INSERT INTO acumulados_diarios (data, chuva_total_corrigida, rajada_max_corrigida)
+                VALUES ('2026-12-15', 100.8, 91.7)
+            """)
+            conn.commit()
+
+        dados = self.consultar_historico("2026-12-15")
+        self.assertEqual(dados["total_chuva"], 349.0)
+        self.assertEqual(dados["dia_parcial"], 15)
+        self.assertEqual(dados["chuva"][13:16], [248.2, 100.8, 0])
+        self.assertEqual((dados["min_temp"], dados["max_temp"], dados["max_vento"]), (18, 33, 91.7))
+        for campo, esperado in {
+            "temp_min": 18, "temp_max": 33, "temp_media": 25.5, "vento": 91.7,
+            "umidade_min": 55, "umidade_max": 90, "uv": 8,
+            "pressao_min": 1000, "pressao_max": 1010,
+        }.items():
+            self.assertEqual(dados[campo][14], esperado, campo)
+        with closing(self.abrir_banco()) as conn:
+            self.assertEqual(conn.execute("SELECT COUNT(*) FROM historico_diario").fetchone()[0], 1)
+
+    def test_historico_usa_leituras_sem_acumulado_e_respeita_fechamento(self):
+        self.inserir_historico("2026-12-31T20:00:00-04:00", 5, 60)
+        self.inserir_historico("2026-12-31T23:59:00-04:00", 8, 45)
+        parcial = self.consultar_historico("2026-12-31")
+        self.assertEqual((parcial["total_chuva"], parcial["max_vento"]), (8, 60))
+        self.assertEqual(parcial["dia_parcial"], 31)
+        with closing(self.abrir_banco()) as conn:
+            conn.execute("INSERT INTO historico_diario (data, chuva_total) VALUES ('2026-12-31', 9)")
+            conn.commit()
+        self.inserir_historico("2027-01-01T00:01:00-04:00", 2, 10)
+        for hoje in ("2026-12-31", "2027-01-01"):
+            fechado = self.consultar_historico(hoje)
+            self.assertEqual(fechado["total_chuva"], 9)
+            self.assertIsNone(fechado["dia_parcial"])
+
+    def test_historico_distingue_dia_seco_de_dia_sem_leitura(self):
+        with closing(self.abrir_banco()) as conn:
+            conn.execute("""
+                INSERT INTO historico_clima (station_data_hora_local, data_hora_local, chuva_hoje)
+                VALUES ('2026-12-14T23:59:00-04:00', '2026-12-15T00:00:05-04:00', 25)
+            """)
+            conn.commit()
+        self.assertIsNone(self.consultar_historico("2026-12-15")["dia_parcial"])
+        self.inserir_historico("2026-12-15T01:00:00-04:00", 0, 0)
+        dados = self.consultar_historico("2026-12-15")
+        self.assertEqual((dados["dia_parcial"], dados["total_chuva"]), (15, 0))
+
     def boletim_mes(self, hoje):
         app = Flask(__name__)
         app.register_blueprint(self.api_module.api_routes)

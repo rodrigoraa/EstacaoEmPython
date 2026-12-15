@@ -45,7 +45,10 @@
     >
       <i class="fa-solid fa-magnifying-glass"></i> Buscar Dados
     </button>
-    <p>Dados registrados a partir do dia 11/03/2026</p>
+    <div>
+      <p>Dados registrados a partir do dia 11/03/2026</p>
+      <p id="avisoParcial" class="text-sm font-semibold" role="status"></p>
+    </div>
   </div>
 
   <div id="cardsResumo" class="grid grid-cols-2 md:grid-cols-4 gap-4 hidden">
@@ -77,10 +80,11 @@
     >
       <i class="fa-solid fa-xmark text-xl"></i>
     </button>
-    <h3 class="text-xl font-bold mb-4 flex items-center gap-2">
+    <h3 class="text-xl font-bold mb-4 flex flex-wrap items-center gap-2">
       <i class="fa-regular fa-calendar-check text-indigo-400"></i>
       Detalhes do Dia:
       <span id="lblDiaSelecionado" class="text-indigo-300">--</span>
+      <span id="detParcial" class="text-sm text-slate-300" hidden>Dados parciais</span>
     </h3>
     <div class="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-6 gap-4 text-sm">
       <div class="bg-slate-700 p-3 rounded-lg">
@@ -328,6 +332,8 @@
       ].text;
     document.getElementById("lblDiaSelecionado").innerText =
       dadosGlobais.dias[index] + " de " + mesSelecionado;
+    document.getElementById("detParcial").hidden =
+      dadosGlobais.dias[index] !== dadosGlobais.dia_parcial;
 
     document.getElementById("detChuva").innerText =
       dadosGlobais.chuva[index] + " mm";
@@ -378,8 +384,10 @@
     const mes = document.getElementById("filtroMes").value;
     const ano = document.getElementById("filtroAno").value;
     const msgVazia = document.getElementById("mensagemVazia");
+    const avisoParcial = document.getElementById("avisoParcial");
     const mobile = emTelaMobile();
 
+    avisoParcial.textContent = "";
     msgVazia.innerText = "Buscando dados...";
     msgVazia.style.display = "block";
     document.getElementById("cardsResumo").classList.add("hidden");
@@ -395,6 +403,10 @@
         }
 
         dadosGlobais = dados;
+        if (dados.dia_parcial) {
+          avisoParcial.textContent =
+            `Dados parciais de ${String(dados.dia_parcial).padStart(2, "0")}/${mes} incluídos no resumo e nos gráficos.`;
+        }
         msgVazia.style.display = "none";
         document.getElementById("cardsResumo").classList.remove("hidden");
         document.getElementById("areaGraficos").classList.remove("hidden");

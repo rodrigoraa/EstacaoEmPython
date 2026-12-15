@@ -13,6 +13,7 @@ from config import (
     regional_stations_config,
 )
 from time_utils import agora_local, data_local, parse_datetime
+from services import rain_event_alerts
 
 api_routes = Blueprint("api", __name__)
 logger = logging.getLogger(__name__)
@@ -210,15 +211,50 @@ def possivel_tempestade(leitura_atual, leituras_recentes):
     return False
 
 
+def alertas_para_post(conn, instante, agora):
+    """Os totais diários não determinam se a estação emitiu um aviso."""
+    limite = max(1, env_int("HEALTH_MAX_READING_AGE_SECONDS", 300))
+
+    def recente(valor):
+        momento = parse_datetime(valor, assume_utc=False)
+        return momento is not None and 0 <= (agora - momento).total_seconds() <= limite
+
+    if instante[:10] != agora.date().isoformat() or not recente(instante):
+        return {"chuva": False, "vento": False, "calor": False, "frio": False}
+
+    def estado(chave):
+        row = conn.execute("SELECT valor_json FROM estado_alertas WHERE chave = ?", (chave,)).fetchone()
+        try:
+            dados = json.loads(row["valor_json"]) if row else {}
+        except (ValueError, TypeError):
+            return {}
+        return dados if isinstance(dados, dict) else {}
+
+    chuva = estado(rain_event_alerts.CHAVE_ESTADO)
+    principal = estado(database.ALERT_STATE_KEY)
+    do_dia = principal.get("data") == instante[:10]
+    calor = do_dia and principal.get("nivel_calor") in (1, 2)
+    frio = do_dia and principal.get("nivel_frio") in (1, 2, 3)
+    return {
+        "chuva": bool(chuva.get("inicio") and chuva.get("nivel") in range(1, len(rain_event_alerts.AVISOS) + 1)
+                      and recente(chuva.get("ultima_leitura_em"))),
+        "vento": do_dia and principal.get("nivel_vento") in (1, 2, 3),
+        "calor": calor and not frio,
+        "frio": frio and not calor,
+    }
+
+
 @api_routes.route("/api/clima")
 def api_clima():
     conn = database.get_db()
+    post = request.args.get("post") == "1"
 
     rows = conn.execute(
         """
         SELECT
             data_hora,
             data_hora_local,
+            station_data_hora_local,
             temp,
             sensacao,
             umidade,
@@ -237,20 +273,40 @@ def api_clima():
         """
     ).fetchall()
 
-    conn.close()
-
     if not rows:
+        conn.close()
         return jsonify({"erro": "Sem dados"})
     row = rows[0]
+    data_hora_exibicao = row["data_hora_local"] or row["data_hora"]
+    extras = {}
+    try:
+        if post:
+            data_hora_exibicao = row["station_data_hora_local"] or data_hora_exibicao
+            agora = agora_local()
+            hoje = data_hora_exibicao[:10] == agora.date().isoformat()
+            extras["leitura_de_hoje"] = hoje
+            extras["alertas"] = alertas_para_post(conn, data_hora_exibicao, agora)
+            extremos = conn.execute(
+                """
+                SELECT MIN(temp) AS temp_min_dia, MAX(temp) AS temp_max_dia
+                FROM historico_clima
+                WHERE ((data_hora_local >= :dia AND data_hora_local < date(:dia, '+2 days'))
+                    OR (data_hora_local IS NULL AND data_hora >= :dia AND data_hora < date(:dia, '+2 days')))
+                  AND substr(COALESCE(station_data_hora_local, data_hora_local, data_hora), 1, 10) = :dia
+                """,
+                {"dia": data_hora_exibicao[:10]},
+            ).fetchone()
+            extras.update(dict(extremos))
+    finally:
+        conn.close()
 
-    acumulado = acumulados.obter_acumulado_diario(data_local())
+    acumulado = acumulados.obter_acumulado_diario(data_hora_exibicao[:10] if post else data_local())
     chuva_corrigida = acumulado.get("chuva_total_corrigida", 0) if acumulado else 0
     rajada_corrigida = acumulado.get("rajada_max_corrigida", 0) if acumulado else 0
 
-    rajada_estado = rajada_maxima_estado_alertas()
+    rajada_estado = None if post else rajada_maxima_estado_alertas()
     rajada_do_dia = maior_float(row["vento_rajada"], rajada_corrigida, rajada_estado)
 
-    data_hora_exibicao = row["data_hora_local"] or row["data_hora"]
     hora = data_hora_exibicao[11:19]
 
     return jsonify(
@@ -270,7 +326,9 @@ def api_clima():
             "chuva_evento": row["chuva_evento"],
             "chuva_hoje": maior_float(row["chuva_hoje"], chuva_corrigida),
             "possivel_tempestade": possivel_tempestade(row, rows),
+            "data_leitura": data_hora_exibicao[:10],
             "hora_leitura": hora,
+            **extras,
         }
     )
 
@@ -421,6 +479,49 @@ def historico_mes():
     conn.close()
 
     return jsonify([dict(d) for d in dados])
+
+@api_routes.route("/api/boletim_mes")
+def boletim_mes():
+    """Inclui o dia em andamento e conta cada total diário de chuva uma só vez."""
+    hoje = data_local()
+    conn = database.get_db()
+    try:
+        row = conn.execute(
+            """
+            WITH registros AS (
+                SELECT substr(COALESCE(station_data_hora_local, data_hora_local, data_hora), 1, 10) AS dia,
+                       MIN(temp) AS minima, MAX(temp) AS maxima, MAX(vento_rajada) AS rajada,
+                       MAX(chuva_hoje) AS chuva, NULL AS corrigida,
+                       MAX(substr(COALESCE(station_data_hora_local, data_hora_local, data_hora), 12, 8)) AS hora
+                FROM historico_clima
+                WHERE (data_hora_local >= :inicio AND data_hora_local < date(:hoje, '+1 day'))
+                   OR (data_hora_local IS NULL AND data_hora >= :inicio AND data_hora < date(:hoje, '+1 day'))
+                GROUP BY dia
+                UNION ALL
+                SELECT data, temp_min, temp_max, vento_rajada_max, chuva_total, NULL, NULL
+                FROM historico_diario WHERE data BETWEEN :inicio AND :hoje
+                UNION ALL
+                SELECT data, NULL, NULL, rajada_max_corrigida, NULL, chuva_total_corrigida, NULL
+                FROM acumulados_diarios WHERE data BETWEEN :inicio AND :hoje
+            ), dias AS (
+                SELECT dia, MIN(minima) AS minima, MAX(maxima) AS maxima, MAX(rajada) AS rajada,
+                       COALESCE(MAX(corrigida), MAX(chuva)) AS chuva, MAX(hora) AS hora
+                FROM registros WHERE dia BETWEEN :inicio AND :hoje GROUP BY dia
+            )
+            SELECT ROUND(SUM(chuva), 1) AS chuva_mes, MAX(maxima) AS temp_max,
+                   MIN(minima) AS temp_min, MAX(rajada) AS rajada_max,
+                   MAX(CASE WHEN dia = :hoje THEN chuva END) AS chuva_hoje,
+                   MAX(CASE WHEN dia = :hoje THEN hora END) AS hora_leitura
+            FROM dias
+            """,
+            {"inicio": hoje[:7] + "-01", "hoje": hoje},
+        ).fetchone()
+    finally:
+        conn.close()
+    if row["chuva_mes"] is None:
+        return jsonify({"erro": "Sem dados de chuva neste mês."})
+    return jsonify(mes=hoje[:7], data_leitura=hoje if row["hora_leitura"] else None, **dict(row))
+
 
 @api_routes.route("/api/recordes_mes")
 def api_recordes_mes():

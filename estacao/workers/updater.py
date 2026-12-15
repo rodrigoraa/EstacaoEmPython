@@ -53,6 +53,7 @@ def configuracao_alertas():
         "chuva_2": chuva_2,
         "chuva_3": chuva_3,
         "chuva_4": chuva_4,
+        "chuva_5": env_float("ALERTA_CHUVA_NIVEL_5", 150),
         "umidade_1": env_float("ALERTA_UMIDADE_NIVEL_1", 30),
         "umidade_2": env_float("ALERTA_UMIDADE_NIVEL_2", 20),
         "umidade_rearme": env_float("ALERTA_UMIDADE_REARME", 35),
@@ -60,6 +61,10 @@ def configuracao_alertas():
             1, env_int("ALERTA_CONFIRMACOES_NIVEL_1", 2)
         ),
     }
+
+
+def limites_chuva(config):
+    return [config[f"chuva_{i}"] for i in range(1, len(rain_event_alerts.AVISOS) + 1)]
 
 
 def log(msg):
@@ -648,7 +653,7 @@ def verificar_alertas(
         chuva_leitura if validade.get("chuva") else None,
         chuva_hoje,
         ocorrido_em_local,
-        (config["chuva_1"], config["chuva_2"], config["chuva_3"], config["chuva_4"]),
+        limites_chuva(config),
         PUBLIC_BASE_URL,
     )
 
@@ -795,7 +800,7 @@ if __name__ == "__main__":
     configurar_logging()
     log("🚀 Updater iniciado")
     config = configuracao_alertas()
-    logger.info("Limites de chuva por evento (mm): %s", [config[f"chuva_{i}"] for i in range(1, 5)])
+    logger.info("Limites de chuva por evento (mm): %s", limites_chuva(config))
     while True:
         executar()
         time.sleep(INTERVALO)

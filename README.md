@@ -4,16 +4,15 @@ Aplicação Flask em produção para coletar dados públicos da Ambient Weather,
 
 ## Regras meteorológicas preservadas
 
-Os limites dos alertas de chuva por evento são:
+| Nível | Chuva acumulada por evento | Aviso |
+|---|---:|---|
+| 1 | 30 mm | Atenção |
+| 2 | 50 mm | Alerta |
+| 3 | 75 mm | Alerta elevado |
+| 4 | 100 mm | Alerta severo |
+| 5 | 150 mm | Alerta extremo |
 
-```text
-CHUVA NÍVEL 1 = 30 mm
-CHUVA NÍVEL 2 = 50 mm
-CHUVA NÍVEL 3 = 75 mm
-CHUVA NÍVEL 4 = 100 mm
-```
-
-Se a configuração antiga mantiver `ALERTA_CHUVA_NIVEL_3=100` e o nível 4 também valer 100 mm (inclusive por padrão), o updater usa 75 mm no nível 3 quando o nível 2 está abaixo de 75 mm. Limites personalizados em ordem crescente são preservados. O log de inicialização mostra os quatro limites efetivos.
+Se a configuração antiga mantiver `ALERTA_CHUVA_NIVEL_3=100` e o nível 4 também valer 100 mm (inclusive por padrão), o updater usa 75 mm no nível 3 quando o nível 2 está abaixo de 75 mm. Limites personalizados em ordem crescente são preservados. O log de inicialização mostra os cinco limites efetivos.
 
 O updater soma os incrementos medidos pela estação e encerra o evento após uma hora sem chuva observada. Uma leitura inválida ou uma lacuna superior a dez minutos interrompe a confirmação da pausa. O estado persiste no SQLite entre reinícios e na virada do dia. Na primeira execução, a leitura válida inicial serve de referência para evitar alertas retroativos.
 
@@ -24,6 +23,20 @@ Os boletins de WhatsApp mostram a localização, o volume em milímetros, o iní
 Após uma hora confirmada sem novos incrementos, o sistema cancela avisos pendentes do evento encerrado. O boletim “CHUVA ENCERRADA” é enviado uma única vez por evento aos inscritos ainda ativos cujo número teve pelo menos um aviso da mesma chuva marcado como enviado até a confirmação. O término corresponde à última precipitação registrada. A duração exclui a hora de espera. Chuvas abaixo do primeiro limite não geram mensagem de encerramento.
 
 A indicação visual de possível tempestade usa `chuva_rate` atual e rajada atual ou recente na mesma janela temporal. Os padrões são 10 mm/h, 60 km/h e 10 minutos.
+
+## Imagens para Status e Stories
+
+Na página inicial, **Gerar story** abre a prévia. No celular, use o botão flutuante com ícone de imagem no canto inferior direito. **Tempo Agora** gera uma imagem vertical de 1080 × 1920 com temperatura, sensação térmica, umidade, vento e chuva do dia. Os demais modelos são quadrados, de 1254 × 1254.
+
+**Temperatura** mostra a leitura atual, a sensação térmica e as temperaturas mínima e máxima do dia da leitura. O título é **ALERTA DE CALOR** ou **ALERTA DE FRIO** quando o estado de alertas do dia confirma o respectivo aviso e a leitura é recente. Sem confirmação, com estados conflitantes ou com leitura antiga, o título é **BOLETIM DE TEMPERATURA**. Gerar a imagem não altera os limites nem envia avisos.
+
+**Chuva** mostra o **Total de hoje**, somando todas as chuvas desde a meia-noite local. Após a virada do dia, o post aguarda a primeira leitura de hoje. **Vento** mostra a rajada máxima do dia da leitura. O horário indica até quando a estação coletou os dados. A rajada máxima pode ter ocorrido antes desse horário.
+
+**Mês** mostra o acumulado mensal de chuva, as temperaturas máxima e mínima e a maior rajada. Um traço indica um recorde indisponível.
+
+**Hoje + mês** mostra lado a lado a chuva de hoje e o acumulado mensal, que já inclui hoje. A data e o horário são os da última leitura local. O modelo aguarda a primeira leitura do dia, mesmo quando já há dados do mês.
+
+Os modelos **Chuva** e **Vento** exibem **ALERTA** quando a estação registra um nível ativo para a chuva em andamento ou um aviso de vento no dia. Sem aviso, com dados de outro dia ou com leitura mais antiga que `HEALTH_MAX_READING_AGE_SECONDS`, exibem **BOLETIM**. Gerar ou baixar o PNG não dispara avisos. A opção **Compartilhar** aparece quando o navegador aceita compartilhar arquivos.
 
 ## Arquitetura
 
@@ -154,6 +167,7 @@ Ative `TRUST_PROXY=true` somente quando a aplicação aceitar tráfego exclusiva
 | `ALERTA_CHUVA_NIVEL_2` | `50` mm |
 | `ALERTA_CHUVA_NIVEL_3` | `75` mm |
 | `ALERTA_CHUVA_NIVEL_4` | `100` mm |
+| `ALERTA_CHUVA_NIVEL_5` | `150` mm |
 
 Também permanecem os limites `ALERTA_CALOR_*`, `ALERTA_FRIO_*`, `ALERTA_VENTO_*`, `ALERTA_UMIDADE_*` e `ALERTA_CONFIRMACOES_NIVEL_1` já usados pelo updater.
 

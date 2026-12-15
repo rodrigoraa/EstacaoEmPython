@@ -19,7 +19,7 @@ class AlertasChuvaPorEventoTest(unittest.TestCase):
         self.enterContext(mock.patch.object(database, "DATABASE", str(pasta / "estacao.db")))
         self.enterContext(mock.patch.object(updater, "STATE_FILE", str(pasta / "alert_state.json")))
         self.enterContext(mock.patch.dict(os.environ))
-        for nivel in range(1, 5):
+        for nivel in range(1, 6):
             os.environ.pop(f"ALERTA_CHUVA_NIVEL_{nivel}", None)
         database.init_db()
         self.conn = database.get_db()
@@ -143,13 +143,14 @@ class AlertasChuvaPorEventoTest(unittest.TestCase):
         self.leitura(1, 10)
         for minuto in range(11, 62, 10):
             self.leitura(minuto, 10)
-        for minuto, total in enumerate((40, 60, 85, 110), start=62):
+        for minuto, total in enumerate((40, 60, 85, 110, 160), start=62):
             self.leitura(minuto, total)
 
         titulos = [
             "🟡 *ATENÇÃO | NOVA CHUVA FORTE*",
             "🟠 *ALERTA | CHUVA INTENSA*",
-            "🔴 *ALERTA GRAVE | CHUVA VOLUMOSA*",
+            "🔴 *ALERTA ELEVADO | CHUVA VOLUMOSA*",
+            "🔴 *ALERTA SEVERO | CHUVA VOLUMOSA*",
             "🟣 *ALERTA EXTREMO | CHUVA VOLUMOSA*",
         ]
         self.assertEqual([a["mensagem"].splitlines()[0] for a in self.alertas()], titulos)
@@ -260,6 +261,32 @@ class AlertasChuvaPorEventoTest(unittest.TestCase):
                 self.leitura(1 + 70 * i + minuto, 25 * (i + 1))
         self.assertEqual(self.alertas(), [])
         self.assertEqual(self.encerramentos(), [])
+
+    def test_150_mm_substitui_pendentes_e_encerra_para_quem_recebeu(self):
+        for minuto, total in enumerate((0, 100, 135, 149.9, 150, 150, 160)):
+            self.leitura(minuto, total)
+        self.assertEqual([(a["nivel"], a["valor"]) for a in self.alertas()], [
+            (4, 100), (5, 150),
+        ])
+        filas = self.conn.execute("""
+            SELECT evento.nivel, fila.status, COUNT(*) FROM alertas_fila fila
+            JOIN alertas_eventos evento ON evento.evento_id = fila.evento_id
+            GROUP BY evento.nivel, fila.status ORDER BY evento.nivel
+        """)
+        self.assertEqual([tuple(row) for row in filas], [
+            (4, "cancelado", 3), (5, "pendente", 3),
+        ])
+        recebido = self.enviar_proximo()
+        for minuto in range(16, 67, 10):
+            self.leitura(minuto, 160)
+        encerramento, = self.encerramentos()
+        self.assertEqual(encerramento["nome"], recebido["nome"])
+        self.assertIn("160,0 mm", encerramento["mensagem"])
+
+    def test_salto_direto_acima_de_150_mm_envia_apenas_o_nivel_5(self):
+        self.leitura(0, 0)
+        self.leitura(1, 162)
+        self.assertEqual([(a["nivel"], a["valor"]) for a in self.alertas()], [(5, 162)])
 
     def test_salto_direto_envia_apenas_alerta_de_100_mm(self):
         self.leitura(0, 0)

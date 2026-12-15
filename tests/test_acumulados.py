@@ -1,9 +1,11 @@
 import importlib
+import json
 import os
 import sqlite3
 import sys
 import tempfile
 import unittest
+from contextlib import closing
 from pathlib import Path
 from unittest import mock
 
@@ -230,8 +232,176 @@ class AcumuladosDiariosTest(unittest.TestCase):
 
         self.assertEqual(resposta.status_code, 200)
         dados = resposta.get_json()
+        self.assertEqual(dados["data_leitura"], "2026-06-25")
+        self.assertEqual(dados["hora_leitura"], "10:00:00")
         self.assertEqual(dados["chuva_hoje"], 40.0)
         self.assertEqual(dados["vento_rajada_max"], 45.0)
+
+    def test_post_usa_acumulados_do_dia_sem_inferir_alerta_pelo_volume(self):
+        self.inserir_historico("2026-06-25T07:00:00-04:00", 80, 91.7)
+        self.inserir_historico("2026-06-25T07:30:00-04:00", 0, 0)
+        self.inserir_historico("2026-06-25T08:00:00-04:00", 20, 5)
+        app = Flask(__name__)
+        app.register_blueprint(self.api_module.api_routes)
+        with mock.patch.object(self.api_module, "agora_local", return_value=self.api_module.parse_datetime(
+            "2026-06-25T08:00:10-04:00"
+        )):
+            dados = app.test_client().get("/api/clima?post=1").get_json()
+        self.assertTrue(dados["leitura_de_hoje"])
+        self.assertEqual(dados["alertas"], {"chuva": False, "vento": False, "calor": False, "frio": False})
+        self.assertEqual((dados["chuva_hoje"], dados["vento_rajada_max"]), (100, 91.7))
+
+    def boletim_mes(self, hoje):
+        app = Flask(__name__)
+        app.register_blueprint(self.api_module.api_routes)
+        with mock.patch.object(self.api_module, "data_local", return_value=hoje):
+            resposta = app.test_client().get("/api/boletim_mes")
+        self.assertEqual(resposta.status_code, 200)
+        return resposta.get_json()
+
+    def test_boletim_mensal_soma_uma_vez_por_dia_e_usa_rajada_corrigida(self):
+        conn = self.abrir_banco()
+        try:
+            conn.executemany("""
+                INSERT INTO historico_clima (data_hora_local, temp, chuva_hoje, vento_rajada, vento_vel)
+                VALUES (?, ?, ?, ?, 8)
+            """, [
+                ("2026-11-30T23:59:59-04:00", 50, 300, 120),
+                ("2026-12-01T08:00:00-04:00", 18.2, 20, 40),
+                ("2026-12-01T12:00:00-04:00", 30, 36, 52),
+                ("2026-12-15T09:00:00-04:00", 32.9, 5, 28),
+                ("2026-12-15T10:00:00-04:00", 29, 8.2, 30),
+                ("2026-12-16T01:00:00-04:00", 2, 100, 140),
+            ])
+            conn.executemany("""
+                INSERT INTO historico_diario (data, chuva_total, temp_min, temp_max, vento_rajada_max)
+                VALUES (?, ?, ?, ?, ?)
+            """, [("2026-12-01", 36, 18.2, 30, 52), ("2026-12-02", 10, 20, 31, 45)])
+            conn.execute("""
+                INSERT INTO acumulados_diarios (data, chuva_total_corrigida, rajada_max_corrigida)
+                VALUES ('2026-12-01', 40, 91.7)
+            """)
+            conn.commit()
+        finally:
+            conn.close()
+        self.assertEqual(self.boletim_mes("2026-12-15"), {
+            "mes": "2026-12", "chuva_mes": 58.2, "temp_max": 32.9,
+            "temp_min": 18.2, "rajada_max": 91.7,
+            "chuva_hoje": 8.2, "data_leitura": "2026-12-15", "hora_leitura": "10:00:00",
+        })
+
+    def test_hoje_e_mes_inclui_total_corrigido_so_uma_vez_e_usa_hora_da_estacao(self):
+        self.inserir_historico("2026-12-01T18:00:00-04:00", 45.2, 12)
+        self.inserir_historico("2026-12-02T14:01:03-04:00", 20, 5)
+        conn = self.abrir_banco()
+        try:
+            conn.execute("UPDATE historico_clima SET station_data_hora_local = ? WHERE id = 2",
+                         ("2026-12-02T13:59:58-04:00",))
+            conn.execute("INSERT INTO acumulados_diarios (data, chuva_total_corrigida) VALUES (?, ?)",
+                         ("2026-12-02", 80))
+            conn.commit()
+        finally:
+            conn.close()
+        dados = self.boletim_mes("2026-12-02")
+        self.assertEqual((dados["chuva_hoje"], dados["chuva_mes"]), (80, 125.2))
+        self.assertEqual(dados["hora_leitura"], "13:59:58")
+        seguinte = self.boletim_mes("2026-12-03")
+        self.assertEqual(seguinte["chuva_mes"], 125.2)
+        self.assertIsNone(seguinte["hora_leitura"])
+        self.assertIsNone(seguinte["chuva_hoje"])
+
+    def test_boletim_mensal_distingue_janeiro_seco_de_mes_sem_dados(self):
+        self.inserir_historico("2026-12-31T23:59:59-04:00", 80, 60)
+        self.assertIn("erro", self.boletim_mes("2027-01-01"))
+        self.inserir_historico("2027-01-01T00:01:00-04:00", 0, 0)
+        dados = self.boletim_mes("2027-01-01")
+        self.assertEqual((dados["mes"], dados["chuva_mes"], dados["rajada_max"]), ("2027-01", 0, 0))
+        self.assertIsNone(dados["temp_min"])
+
+    def test_post_de_chuva_distingue_ultima_leitura_de_ontem_e_zero_de_hoje(self):
+        self.inserir_historico("2026-06-25T23:59:00-04:00", 83, 12)
+        app = Flask(__name__)
+        app.register_blueprint(self.api_module.api_routes)
+        client = app.test_client()
+        agora = self.api_module.parse_datetime("2026-06-26T00:01:00-04:00")
+        with mock.patch.object(self.api_module, "agora_local", return_value=agora):
+            self.assertFalse(client.get("/api/clima?post=1").get_json()["leitura_de_hoje"])
+            self.inserir_historico("2026-06-26T00:00:30-04:00", 0, 0)
+            dados = client.get("/api/clima?post=1").get_json()
+            self.assertTrue(dados["leitura_de_hoje"])
+            self.assertEqual(dados["chuva_hoje"], 0)
+
+    def test_post_segue_chuva_ativa_e_vento_do_dia_e_descarta_leitura_antiga(self):
+        instante = "2026-06-25T08:00:00-04:00"
+        self.inserir_historico(instante, 80, 91.7)
+        app = Flask(__name__)
+        app.register_blueprint(self.api_module.api_routes)
+        client = app.test_client()
+        chuva = {"inicio": instante, "nivel": 3, "ultima_leitura_em": instante}
+        self.database.salvar_estado_alertas({"data": "2026-06-25", "nivel_vento": 2})
+
+        def consultar(agora):
+            conn = self.abrir_banco()
+            try:
+                conn.execute("INSERT OR REPLACE INTO estado_alertas (chave, valor_json) VALUES (?, ?)",
+                             ("chuva_evento_alertas", json.dumps(chuva)))
+                conn.commit()
+            finally:
+                conn.close()
+            with mock.patch.object(self.api_module, "agora_local",
+                                   return_value=self.api_module.parse_datetime(agora)):
+                return client.get("/api/clima?post=1").get_json()["alertas"]
+
+        sem_alertas = {"chuva": False, "vento": False, "calor": False, "frio": False}
+        self.assertEqual(consultar(instante), dict(sem_alertas, chuva=True, vento=True))
+        self.assertEqual(consultar("2026-06-26T08:00:00-04:00"), sem_alertas)
+        chuva.update(inicio=None, nivel=0)
+        self.assertEqual(consultar(instante), dict(sem_alertas, vento=True))
+        self.database.salvar_estado_alertas({"data": "2026-06-24", "nivel_vento": 2})
+        self.assertEqual(consultar(instante), sem_alertas)
+
+    def test_post_temperatura_exige_aviso_confirmado_do_dia_e_leitura_recente(self):
+        instante = "2026-06-25T08:00:00-04:00"
+        self.inserir_historico(instante, 0, 0)
+        app = Flask(__name__)
+        app.register_blueprint(self.api_module.api_routes)
+        client = app.test_client()
+
+        def avisos(temp, calor=0, frio=0, data="2026-06-25", agora=instante):
+            with closing(self.database.get_db()) as conn, conn:
+                conn.execute("UPDATE historico_clima SET temp = ?", (temp,))
+            self.database.salvar_estado_alertas({"data": data, "nivel_calor": calor, "nivel_frio": frio})
+            with mock.patch.object(self.api_module, "agora_local",
+                                   return_value=self.api_module.parse_datetime(agora)):
+                alertas = client.get("/api/clima?post=1").get_json()["alertas"]
+            return alertas["calor"], alertas["frio"]
+
+        self.assertEqual(avisos(41), (False, False))
+        self.assertEqual(avisos(41, calor=2), (True, False))
+        self.assertEqual(avisos(11, frio=1), (False, True))
+        self.assertEqual(avisos(-1, frio=3), (False, True))
+        self.assertEqual(avisos(10, frio=1, data="2026-06-24"), (False, False))
+        self.assertEqual(avisos(40, calor=2, agora="2026-06-25T10:00:00-04:00"), (False, False))
+        self.assertEqual(avisos(19, calor=1, frio=2), (False, False))
+
+    def test_post_temperatura_extremos_apenas_do_dia_da_estacao(self):
+        with closing(self.database.get_db()) as conn, conn:
+            conn.executemany("""
+                INSERT INTO historico_clima (data_hora_local, station_data_hora_local, temp, sensacao)
+                VALUES (?, ?, ?, ?)
+            """, [
+                ("2026-06-25T00:01:00-04:00", "2026-06-24T23:59:00-04:00", 39, 41),
+                ("2026-06-25T03:00:00-04:00", None, 0, -1),
+                ("2026-06-25T09:00:00-04:00", None, 16.2, 18),
+                ("2026-06-25T10:00:00-04:00", None, 15, 14.7),
+            ])
+        app = Flask(__name__)
+        app.register_blueprint(self.api_module.api_routes)
+        client = app.test_client()
+        dados = client.get("/api/clima?post=1").get_json()
+        self.assertEqual((dados["temp_min_dia"], dados["temp_max_dia"]), (0, 16.2))
+        self.assertEqual((dados["temp"], dados["sensacao"]), (15, 14.7))
+        self.assertNotIn("temp_max_dia", client.get("/api/clima").get_json())
 
 
 if __name__ == "__main__":

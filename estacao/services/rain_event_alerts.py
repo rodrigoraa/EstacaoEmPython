@@ -18,8 +18,9 @@ MOTIVO_FIM = "Chuva encerrada após uma hora sem precipitação registrada."
 AVISOS = (
     ("🟡", "ATENÇÃO", "CHUVA FORTE", "Fique atento às condições do tempo e redobre os cuidados ao dirigir.", 50),
     ("🟠", "ALERTA", "CHUVA INTENSA", "Atenção a possíveis alagamentos. Evite atravessar vias alagadas.", 80),
-    ("🔴", "ALERTA GRAVE", "CHUVA VOLUMOSA", "Evite áreas sujeitas a alagamentos e mantenha distância de córregos e enxurradas.", 100),
-    ("🟣", "ALERTA EXTREMO", "CHUVA VOLUMOSA", "Evite deslocamentos desnecessários e procure um local seguro em caso de alagamento.", 120),
+    ("🔴", "ALERTA ELEVADO", "CHUVA VOLUMOSA", "Evite áreas sujeitas a alagamentos e mantenha distância de córregos e enxurradas.", 100),
+    ("🔴", "ALERTA SEVERO", "CHUVA VOLUMOSA", "Evite deslocamentos desnecessários e procure um local seguro em caso de alagamento.", 120),
+    ("🟣", "ALERTA EXTREMO", "CHUVA VOLUMOSA", "Não atravesse áreas alagadas. Siga as orientações da Defesa Civil.", 140),
 )
 MOTIVO_SUBSTITUICAO = "Substituído por um alerta mais grave da mesma chuva."
 

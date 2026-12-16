@@ -26,7 +26,7 @@ A indicação visual de possível tempestade usa `chuva_rate` atual e rajada atu
 
 ## Imagens para Status e Stories
 
-Na página inicial, **Gerar story** abre a prévia. No celular, use o botão flutuante com ícone de imagem no canto inferior direito. **Tempo Agora** gera uma imagem vertical de 1080 × 1920 com temperatura, sensação térmica, umidade, vento e chuva do dia. Os demais modelos são quadrados, de 1254 × 1254.
+Na página inicial, **Gerar story** abre a prévia. No celular, use o botão flutuante com ícone de imagem no canto inferior direito. Todos os modelos geram imagens verticais em PNG de **1080 × 1920 pixels (9:16)** com a logo oficial da escola. **Tempo Agora** mostra temperatura, sensação térmica, umidade, vento e chuva do dia.
 
 **Temperatura** mostra a leitura atual, a sensação térmica e as temperaturas mínima e máxima do dia da leitura. O título é **ALERTA DE CALOR** ou **ALERTA DE FRIO** quando o estado de alertas do dia confirma o respectivo aviso e a leitura é recente. Sem confirmação, com estados conflitantes ou com leitura antiga, o título é **BOLETIM DE TEMPERATURA**. Gerar a imagem não altera os limites nem envia avisos.
 

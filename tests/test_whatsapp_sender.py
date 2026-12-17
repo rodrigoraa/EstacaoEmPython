@@ -56,6 +56,15 @@ class WhatsAppSenderTest(unittest.TestCase):
         ):
             os.environ.pop(chave, None)
 
+    def test_worker_processa_expiracao_mesmo_sem_evolution(self):
+        with mock.patch.object(self.sender, "verificar_prontidao_evolution",
+                               return_value=(False, "offline")), \
+             mock.patch.object(self.sender, "processar_pendencias") as rotina, \
+             mock.patch.object(self.sender.time, "sleep", side_effect=InterruptedError):
+            with self.assertRaises(InterruptedError):
+                self.sender.rodar_continuamente()
+        rotina.assert_called_once_with(pronta=False)
+
     def abrir_banco(self):
         conn = sqlite3.connect(os.environ["ESTACAO_DB"])
         conn.row_factory = sqlite3.Row

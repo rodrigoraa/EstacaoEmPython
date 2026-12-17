@@ -1,4 +1,6 @@
 import importlib
+import re
+from datetime import datetime, timedelta, timezone
 import os
 import sqlite3
 import sys
@@ -118,7 +120,7 @@ class CancelamentoAlertasTest(unittest.TestCase):
     def test_cadastro_com_whatsapp_fica_pendente_e_envia_confirmacao(self):
         envios = []
         self.public_module.enviar_link_confirmacao_whatsapp = (
-            lambda numero, link: envios.append((numero, link))
+            lambda numero, link, *args: envios.append((numero, link))
         )
         resposta = self.post(
             "/",
@@ -144,7 +146,7 @@ class CancelamentoAlertasTest(unittest.TestCase):
         self.assertEqual(usuario["receber_whatsapp"], 0)
         self.assertEqual(usuario["status_cadastro"], "pendente")
         self.assertEqual(envios[0][0], "5567999999999")
-        token = parse_qs(urlparse(envios[0][1]).query)["token"][0]
+        token = urlparse(envios[0][1]).path.split("/c/")[1]
         self.assertEqual(
             self.signup_tokens.validar_token_confirmacao(token),
             (usuario["id"], "5567999999999"),
@@ -153,6 +155,146 @@ class CancelamentoAlertasTest(unittest.TestCase):
             [evento["acao"] for evento in self.eventos_cadastro()],
             ["cadastro"],
         )
+
+    def iniciar_pendencia(self):
+        self.inicio = datetime(2026, 1, 1, 14, tzinfo=timezone.utc)
+        self.relogio = self.enterContext(patch("time_utils.agora_utc", return_value=self.inicio))
+        self.envio = self.enterContext(patch("services.whatsapp_service.enviar_whatsapp"))
+        self.dados = {"nome": "Maria Silva", "telefone": "67999999999",
+                      "endereco": "Rua 1", "whatsapp": "1"}
+        self.post("/", data=self.dados)
+        return self.link_enviado()
+
+    def link_enviado(self):
+        texto = self.envio.call_args.args[1]
+        return re.search(r"/c/[A-Za-z0-9_-]{22}(?=\s|$)", texto).group()
+
+    def test_lembretes_confirmacao_e_reinicio(self):
+        inicial = self.iniciar_pendencia()
+        from services.signup_reminders import processar_pendencias
+        processar_pendencias()
+        self.assertEqual(self.envio.call_count, 1)
+        self.relogio.return_value += timedelta(hours=24)
+        self.assertEqual(self.client.get(inicial).status_code, 400)
+        processar_pendencias()
+        primeiro = self.link_enviado()
+        self.assertNotEqual(inicial, primeiro)
+        self.assertIn("Maria", self.envio.call_args.args[1])
+        self.database.init_db()
+        processar_pendencias()
+        self.assertEqual(self.envio.call_count, 2)
+        self.relogio.return_value += timedelta(hours=24)
+        processar_pendencias()
+        ultimo = self.link_enviado()
+        self.assertIn("excluído", self.envio.call_args.args[1])
+        self.assertEqual(self.client.get(primeiro).status_code, 400)
+        self.assertEqual(self.client.get(ultimo).status_code, 200)
+        self.relogio.return_value += timedelta(hours=24)
+        processar_pendencias()
+        self.assertEqual(self.envio.call_count, 3)
+        self.assertEqual(self.usuario_por_telefone("67999999999")["status_cadastro"], "ativo")
+
+    def test_exclusao_offline_preserva_ativos_e_permite_novo_cadastro(self):
+        inicial = self.iniciar_pendencia()
+        from services.signup_reminders import processar_pendencias
+        self.cadastrar_usuario("67988887777")
+        self.relogio.return_value += timedelta(hours=71, minutes=59)
+        processar_pendencias(pronta=False)
+        self.assertEqual(self.total_usuarios(), 2)
+        self.relogio.return_value += timedelta(minutes=1)
+        processar_pendencias(pronta=False)
+        processar_pendencias()
+        self.assertEqual(self.total_usuarios(), 1)
+        self.assertIsNotNone(self.usuario_por_telefone("67988887777"))
+        self.assertEqual([(e["acao"], e["telefone"]) for e in self.eventos_cadastro()],
+                         [("cadastro_expirado", None)])
+        self.post("/", data=self.dados)
+        self.assertEqual(self.envio.call_count, 2)
+        self.assertEqual(self.client.get(inicial).status_code, 400)
+        self.assertEqual(self.client.get(self.link_enviado()).status_code, 200)
+
+    def test_janela_cuiaba_e_prazo_absoluto(self):
+        self.iniciar_pendencia()
+        from services.signup_reminders import processar_pendencias
+        self.relogio.return_value += timedelta(hours=32)  # 18h em Cuiabá
+        processar_pendencias()
+        self.assertEqual(self.envio.call_count, 1)
+        self.relogio.return_value += timedelta(hours=14)  # 8h
+        processar_pendencias()
+        self.assertEqual(self.envio.call_count, 2)
+        self.relogio.return_value += timedelta(hours=2)
+        processar_pendencias()
+        self.assertEqual(self.envio.call_count, 2)  # link anterior ainda válido
+        self.relogio.return_value += timedelta(hours=22)
+        processar_pendencias()
+        self.assertEqual(self.envio.call_count, 3)
+        self.assertIn("10:00", self.envio.call_args.args[1])
+        self.relogio.return_value += timedelta(hours=2)
+        self.assertEqual(self.client.get(self.link_enviado()).status_code, 400)
+        processar_pendencias()
+        self.assertEqual(self.total_usuarios(), 0)
+
+    def test_reenvio_revoga_link_e_confirmacao_interrompe_lembretes(self):
+        inicial = self.iniciar_pendencia()
+        from services.signup_reminders import processar_pendencias
+        self.relogio.return_value += timedelta(minutes=6)
+        self.post("/", data=self.dados)
+        self.assertEqual(self.envio.call_count, 2)
+        self.assertEqual(self.client.get(inicial).status_code, 400)
+        self.assertEqual(self.client.get(self.link_enviado()).status_code, 200)
+        self.relogio.return_value += timedelta(hours=25)
+        processar_pendencias()
+        self.assertEqual(self.envio.call_count, 2)
+
+    def test_dois_workers_reservam_uma_unica_vez_mesmo_com_falha(self):
+        from concurrent.futures import ThreadPoolExecutor
+        from services.signup_reminders import processar_pendencias
+        self.iniciar_pendencia()
+        self.relogio.return_value += timedelta(hours=24)
+        self.envio.side_effect = RuntimeError("timeout")
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            list(pool.map(processar_pendencias, [True, True]))
+        processar_pendencias()
+        self.assertEqual(self.envio.call_count, 2)
+        self.assertEqual([e["acao"] for e in self.eventos_cadastro()],
+                         ["cadastro", "lembrete_1_reservado", "lembrete_1_falhou"])
+
+    def test_retomada_tardia_pula_primeiro_lembrete_e_nao_estende_prazo(self):
+        from services.signup_reminders import processar_pendencias
+        self.iniciar_pendencia()
+        self.relogio.return_value += timedelta(hours=50)
+        processar_pendencias()
+        self.assertIn("último lembrete", self.envio.call_args.args[1])
+        self.relogio.return_value += timedelta(hours=21, minutes=59)
+        self.post("/", data=self.dados)
+        ultimo = self.link_enviado()
+        self.assertEqual(self.envio.call_count, 3)
+        self.relogio.return_value += timedelta(minutes=1)
+        self.assertEqual(self.client.get(ultimo).status_code, 400)
+        self.post("/", data=self.dados)
+        self.assertEqual(self.envio.call_count, 4)
+        self.assertEqual(self.total_usuarios(), 1)
+        self.assertEqual(self.client.get(ultimo).status_code, 400)
+
+    def test_edicao_de_telefone_revoga_link_curto(self):
+        link = self.iniciar_pendencia()
+        conn = self.abrir_banco()
+        conn.execute("UPDATE usuarios SET telefone = '67988887777'")
+        conn.execute("UPDATE usuarios SET telefone = '67999999999'")
+        conn.commit()
+        conn.close()
+        self.assertEqual(self.client.get(link).status_code, 400)
+
+    def test_expiracao_remove_controle_de_cancelamento_do_pendente(self):
+        from services.signup_reminders import processar_pendencias
+        self.iniciar_pendencia()
+        self.post("/unsubscribe/request", data={"telefone": self.dados["telefone"]})
+        self.relogio.return_value += timedelta(hours=72)
+        processar_pendencias()
+        conn = self.abrir_banco()
+        controles = conn.execute("SELECT COUNT(*) FROM cadastro_mensagens_controle").fetchone()[0]
+        conn.close()
+        self.assertEqual(controles, 0)
 
     def test_cadastro_sem_whatsapp_salva_sem_confirmacao(self):
         resposta = self.post(
@@ -205,7 +347,7 @@ class CancelamentoAlertasTest(unittest.TestCase):
     def test_cadastro_pendente_repetido_aplica_cooldown_sem_alterar_usuario(self):
         envios = []
         self.public_module.enviar_link_confirmacao_whatsapp = (
-            lambda numero, link: envios.append((numero, link))
+            lambda numero, link, *args: envios.append((numero, link))
         )
         primeiro = {
             "nome": "Maria Original",
@@ -232,7 +374,7 @@ class CancelamentoAlertasTest(unittest.TestCase):
         self.assertEqual(usuario["receber_whatsapp"], 0)
         self.assertEqual(usuario["status_cadastro"], "pendente")
         self.assertEqual(len(envios), 1)
-        primeiro_token = parse_qs(urlparse(envios[0][1]).query)["token"][0]
+        primeiro_token = urlparse(envios[0][1]).path.split("/c/")[1]
         self.assertEqual(
             self.signup_tokens.validar_token_confirmacao(primeiro_token),
             (usuario["id"], "5567999999999"),
@@ -246,7 +388,7 @@ class CancelamentoAlertasTest(unittest.TestCase):
         self.cadastrar_usuario()
         envios = []
         self.public_module.enviar_link_confirmacao_whatsapp = (
-            lambda numero, link: envios.append((numero, link))
+            lambda numero, link, *args: envios.append((numero, link))
         )
 
         resposta = self.post(
@@ -326,7 +468,7 @@ class CancelamentoAlertasTest(unittest.TestCase):
         conn.close()
         envios = []
         self.public_module.enviar_link_confirmacao_whatsapp = (
-            lambda numero, link: envios.append((numero, link))
+            lambda numero, link, *args: envios.append((numero, link))
         )
 
         app_limitado = Flask(

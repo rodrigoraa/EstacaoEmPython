@@ -15,6 +15,7 @@ load_dotenv(encoding="utf-8")
 
 import database
 from services.alert_queue_service import atualizar_evento
+from services.signup_reminders import processar_pendencias
 from services.rain_event_alerts import motivo_substituicao
 from services.whatsapp_service import enviar_whatsapp, verificar_prontidao_evolution
 from time_utils import agora_utc, parse_datetime
@@ -401,8 +402,15 @@ def processar_lote_paralelo(workers=WHATSAPP_WORKERS, retry_failed=False):
 def rodar_continuamente(intervalo=INTERVALO_ENVIO_USUARIOS, retry_failed=False):
     log("🚀 Worker de WhatsApp iniciado")
     ultimo_motivo = None
+    proxima_verificacao = 0
     while True:
         pronta, motivo = verificar_prontidao_evolution()
+        if time.monotonic() >= proxima_verificacao:
+            try:
+                processar_pendencias(pronta=pronta)
+            except Exception:
+                logger.exception("Falha ao processar cadastros pendentes")
+            proxima_verificacao = time.monotonic() + 30
         if not pronta:
             if motivo != ultimo_motivo:
                 log(f"⏳ Fila aguardando Evolution: {motivo}. Tentativas preservadas.")

@@ -1,7 +1,11 @@
+import hashlib
+import re
 import secrets
+from contextlib import closing
 
 from itsdangerous import BadSignature, SignatureExpired, URLSafeTimedSerializer
 
+import time_utils
 from config import env_int, env_str
 
 
@@ -42,13 +46,56 @@ def gerar_token_confirmacao(usuario_id, telefone):
         conn.close()
 
 
+PRAZO_CADASTRO = 72 * 3600
+
+
+def validade_segundos():
+    return min(72, max(1, env_int("SIGNUP_CONFIRM_TOKEN_MAX_AGE_HOURS", 24))) * 3600
+
+
+def emitir_link_curto(conn, usuario_id, expira, etapa):
+    token = secrets.token_urlsafe(16)
+    conn.execute("""
+        UPDATE usuarios SET confirmacao_hash = ?, confirmacao_nonce = cadastro_nonce,
+            confirmacao_expira = ?, lembrete_etapa = ?
+        WHERE id = ?
+    """, (hashlib.sha256(token.encode()).hexdigest(), expira, etapa, usuario_id))
+    return token
+
+
+def _validar_prazo(usuario):
+    agora = time_utils.agora_utc().timestamp()
+    criado = time_utils.parse_datetime(usuario["criado_em"])
+    if (not criado or agora >= criado.timestamp() + PRAZO_CADASTRO
+            or (usuario["confirmacao_expira"] is not None and agora >= usuario["confirmacao_expira"])):
+        raise TokenConfirmacaoExpirado
+
+
+def _validar_curto(conn, token):
+    usuario = conn.execute("""
+        SELECT id, telefone_canonico, criado_em, confirmacao_expira FROM usuarios
+        WHERE confirmacao_hash = ? AND confirmacao_nonce = cadastro_nonce
+          AND duplicado_de IS NULL AND status_cadastro IN ('pendente', 'ativo')
+    """, (hashlib.sha256(token.encode()).hexdigest(),)).fetchone()
+    if not usuario:
+        raise TokenConfirmacaoInvalido
+    _validar_prazo(usuario)
+    return usuario["id"], usuario["telefone_canonico"]
+
+
 def validar_token_confirmacao(token, *, conn=None):
     if not isinstance(token, str) or not token or len(token) > 2048:
         raise TokenConfirmacaoInvalido
+    if re.fullmatch(r"[A-Za-z0-9_-]{22}", token):
+        if conn is not None:
+            return _validar_curto(conn, token)
+        import database
+        with closing(database.get_db()) as banco:
+            return _validar_curto(banco, token)
     try:
         dados = _serializer().loads(
             token,
-            max_age=min(72, max(1, env_int("SIGNUP_CONFIRM_TOKEN_MAX_AGE_HOURS", 24))) * 3600,
+            max_age=validade_segundos(),
         )
     except SignatureExpired as erro:
         raise TokenConfirmacaoExpirado from erro
@@ -72,6 +119,12 @@ def validar_token_confirmacao(token, *, conn=None):
         if (not usuario or usuario["id"] != dados["usuario_id"]
                 or usuario["cadastro_nonce"] != dados["cadastro_nonce"]):
             raise TokenConfirmacaoInvalido
+        estado = conn.execute("""
+            SELECT criado_em, confirmacao_hash, confirmacao_expira FROM usuarios WHERE id = ?
+        """, (usuario["id"],)).fetchone()
+        if estado["confirmacao_hash"] is not None:
+            raise TokenConfirmacaoInvalido
+        _validar_prazo(estado)
         return usuario["id"], usuario["telefone_canonico"]
     finally:
         if proprio:

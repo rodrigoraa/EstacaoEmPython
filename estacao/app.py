@@ -103,6 +103,8 @@ def create_app(config_override=None):
     @aplicacao.after_request
     def adicionar_headers_seguranca(response):
         response.headers.setdefault("X-Content-Type-Options", "nosniff")
+        if request.endpoint == "public.confirmar_cadastro":
+            response.headers["Referrer-Policy"] = "no-referrer"
         response.headers.setdefault("Referrer-Policy", "strict-origin-when-cross-origin")
         response.headers.setdefault(
             "Permissions-Policy", "camera=(), microphone=(), geolocation=()"

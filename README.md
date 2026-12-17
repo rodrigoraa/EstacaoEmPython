@@ -295,7 +295,14 @@ Estações com `DADOS_ESTAGNADOS` não fornecem confirmação regional, mesmo qu
 | `WHATSAPP_WORKERS` | `3` | não | consumidores concorrentes |
 | `WHATSAPP_MAX_TENTATIVAS` | `4` | não | máximo de tentativas |
 
-Novos cadastros que marcam WhatsApp entram como `pendente` e `receber_whatsapp=0`. O link assinado `/signup/confirm?token=...` torna o cadastro ativo de modo idempotente. Usuários legados permanecem ativos. O cancelamento mantém token assinado e confirmação em duas etapas.
+Novos cadastros com WhatsApp entram como `pendente` e `receber_whatsapp=0`. O link `/c/<token>` usa 128 bits aleatórios. O banco guarda apenas o hash do token. Cada reenvio invalida o link anterior. Links assinados antigos continuam aceitos até expirarem ou serem substituídos. O cancelamento mantém a confirmação em duas etapas.
+
+O processo contínuo `workers/whatsapp_sender.py` verifica pendências a cada 30 segundos, com até um lembrete por ciclo. Configure o mesmo `PUBLIC_BASE_URL` e `ESTACAO_DB` na aplicação e no worker. Os modos `--once` e `--limite` processam apenas a fila de alertas.
+
+- Após 24 e 48 horas, o worker envia um lembrete se o link anterior expirou. A janela vai das 8h até antes das 18h em Cuiabá. Após uma interrupção, só a etapa atual pode ser enviada.
+- O reenvio manual respeita o intervalo de cinco minutos e substitui o lembrete da etapa atual. Reservas persistem antes do envio. Uma falha ou reinício não dispara nova tentativa automática da mesma etapa.
+- Após 72 horas do cadastro original, nenhum link permite ativação. O próximo ciclo exclui pendências sem confirmação, mesmo com a Evolution desconectada. A limpeza remove eventos associados ao cadastro e registra `cadastro_expirado` sem dados pessoais. O mesmo número pode se cadastrar novamente.
+- Para atualizar, faça backup, execute `python init_db.py` em `estacao/` e reinicie a aplicação e o worker. A primeira execução também remove pendências antigas com pelo menos 72 horas. Para pendências sem data de criação, o prazo começa na migração.
 
 Cada processo valida apenas a configuração que utiliza; importar a aplicação não exige Evolution configurada. Telefones e nomes são mascarados nos logs e detalhes de erro externos são limitados/sanitizados.
 
@@ -303,7 +310,7 @@ A fila mantém semântica at-least-once. Se a Evolution aceitar uma mensagem e a
 
 ## Banco e migrations
 
-O SQLite usa WAL, `synchronous=FULL`, `busy_timeout` e foreign keys. O schema atual é a versão `9`, registrada na pequena tabela `schema_version`.
+O SQLite usa WAL, `synchronous=FULL`, `busy_timeout` e foreign keys. O schema atual é a versão `11`, registrada na pequena tabela `schema_version`.
 
 Execute a migration leve explicitamente antes de reiniciar os serviços:
 
@@ -509,7 +516,7 @@ gunicorn -w 2 -b 127.0.0.1:8080 app:app
 
 As rotas públicas existentes da estação foram preservadas, incluindo páginas, APIs, cancelamento e `/deploy/python` e `/deploy/php`. As superfícies experimentais ficam sob autenticação administrativa:
 
-- `GET /signup/confirm`: confirmação do double opt-in;
+- `GET /c/<token>` e `GET /signup/confirm`: confirmação do double opt-in;
 - `GET /health`: status externo sem PII/segredos;
 - `GET /admin/radar`: último estado persistido, imagem, clusters e tracking;
 - `GET /admin/api/radar/status`: JSON do radar sem chave nem paths internos;

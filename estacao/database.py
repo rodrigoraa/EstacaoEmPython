@@ -9,7 +9,7 @@ from config import env_str
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 DATABASE = os.environ.get("ESTACAO_DB", os.path.join(BASE_DIR, "estacao.db"))
 ALERT_STATE_KEY = "principal"
-SCHEMA_VERSION = 10
+SCHEMA_VERSION = 11
 logger = logging.getLogger(__name__)
 
 
@@ -125,6 +125,17 @@ def garantir_tabela_usuarios(conn):
     # solicitados pelo site são gravados explicitamente como pendentes.
     garantir_coluna(conn, "usuarios", "status_cadastro", "TEXT DEFAULT 'ativo'")
     garantir_coluna(conn, "usuarios", "confirmado_em", "TEXT")
+    garantir_coluna(conn, "usuarios", "confirmacao_hash", "TEXT")
+    garantir_coluna(conn, "usuarios", "confirmacao_nonce", "TEXT")
+    garantir_coluna(conn, "usuarios", "confirmacao_expira", "INTEGER")
+    garantir_coluna(conn, "usuarios", "lembrete_etapa", "INTEGER NOT NULL DEFAULT 0")
+    conn.execute("""CREATE UNIQUE INDEX IF NOT EXISTS idx_confirmacao_hash
+                    ON usuarios(confirmacao_hash) WHERE confirmacao_hash IS NOT NULL""")
+    conn.execute("""CREATE INDEX IF NOT EXISTS idx_cadastros_pendentes
+                    ON usuarios(criado_em) WHERE status_cadastro = 'pendente'""")
+    # Bases antigas sem DEFAULT em criado_em não têm uma data confiável.
+    conn.execute("""UPDATE usuarios SET criado_em = CURRENT_TIMESTAMP
+                    WHERE status_cadastro = 'pendente' AND criado_em IS NULL""")
 
 
 def garantir_tabela_alertas_envios(conn):

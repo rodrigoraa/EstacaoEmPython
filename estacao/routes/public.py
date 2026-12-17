@@ -1,10 +1,13 @@
 import os
 import logging
-import sqlite3
 
 from flask import Blueprint, g, render_template, request
 
 import database
+import time_utils
+from services.signup_reminders import (
+    enviar_link_confirmacao_whatsapp, excluir_expirados, preparar_confirmacao,
+)
 from extensions import limiter
 from csrf import gerar_csrf_token, validar_csrf
 from config import env_str, public_url
@@ -14,7 +17,6 @@ from services.subscriber_security import buscar_cadastro, reservar_envio, valida
 from signup_tokens import (
     TokenConfirmacaoExpirado,
     TokenConfirmacaoInvalido,
-    gerar_token_confirmacao,
     validar_token_confirmacao,
 )
 from unsubscribe_tokens import (
@@ -90,23 +92,6 @@ def enviar_link_cancelamento_whatsapp(numero, link_cancelamento):
     enviar_whatsapp(numero, mensagem)
 
 
-def enviar_link_confirmacao_whatsapp(numero, link_confirmacao):
-    from services.whatsapp_service import enviar_whatsapp
-
-    mensagem = (
-        "Confirme seu cadastro nos alertas meteorológicos da EE São José.\n\n"
-        f"Acesse: {link_confirmacao}\n\n"
-        "Se você não solicitou, ignore esta mensagem."
-    )
-    enviar_whatsapp(numero, mensagem)
-
-
-def enviar_confirmacao_cadastro(usuario_id, telefone):
-    token = gerar_token_confirmacao(usuario_id, telefone)
-    link = public_url(f"signup/confirm?token={token}")
-    enviar_link_confirmacao_whatsapp(telefone_com_codigo_pais(telefone), link)
-
-
 def obter_ultima_leitura_persistida():
     conn = database.get_db()
     try:
@@ -154,49 +139,53 @@ def index():
         receber_whatsapp = request.form.get("whatsapp") == "1"
         conn = database.get_db()
         try:
-            try:
+            conn.execute("BEGIN IMMEDIATE")
+            agora = int(time_utils.agora_utc().timestamp())
+            excluir_expirados(conn, agora, telefone)
+            usuario = buscar_cadastro(conn, telefone)
+            if not usuario:
                 cursor = conn.execute("""
-                    INSERT INTO usuarios (nome, telefone, endereco, receber_whatsapp, status_cadastro)
-                    VALUES (?, ?, ?, 0, ?)
-                """, (nome, telefone, endereco, "pendente" if receber_whatsapp else "ativo"))
+                    INSERT INTO usuarios (nome, telefone, endereco, receber_whatsapp, status_cadastro, criado_em)
+                    VALUES (?, ?, ?, 0, ?, datetime(?, 'unixepoch'))
+                """, (nome, telefone, endereco, "pendente" if receber_whatsapp else "ativo", agora))
                 usuario_id = cursor.lastrowid
                 database.registrar_cadastro_evento(
                     conn, "cadastro", usuario_id=usuario_id, nome=nome, telefone=telefone,
                     endereco=endereco, receber_whatsapp=0,
                     detalhe="Cadastro pendente de consentimento" if receber_whatsapp else "Cadastro sem alertas",
                 )
-                enviar = receber_whatsapp and reservar_envio(conn, telefone, "confirmacao")
+                envio = receber_whatsapp and preparar_confirmacao(conn, usuario_id, agora)
                 conn.commit()  # Never hold a write lock while waiting for WhatsApp.
-                if enviar:
+                if envio:
                     try:
-                        enviar_confirmacao_cadastro(usuario_id, telefone)
+                        enviar_link_confirmacao_whatsapp(*envio)
                         mensagem = "✅ Cadastro pendente. Confira seu WhatsApp para confirmar."
                     except Exception as erro:
                         logger.error("Falha ao enviar confirmacao para %s: %s",
                                      mascarar_telefone(telefone), erro_externo_seguro(erro))
                         mensagem = ("⚠️ Cadastro salvo como pendente, mas não foi possível enviar "
                                     "a confirmação agora. Tente novamente mais tarde.")
+                elif receber_whatsapp:
+                    mensagem = "ℹ️ Cadastro pendente. Solicite outro link em alguns minutos."
                 else:
                     mensagem = "✅ Cadastro realizado com sucesso!"
-            except sqlite3.IntegrityError:
-                conn.rollback()
-                usuario = buscar_cadastro(conn, telefone)
-                enviar = False
-                if usuario and usuario["status_cadastro"] == "pendente" and receber_whatsapp:
+            else:
+                envio = None
+                if usuario["status_cadastro"] == "pendente" and receber_whatsapp:
                     g.signup_confirmation_resent = True
-                    enviar = reservar_envio(conn, telefone, "confirmacao")
+                    envio = preparar_confirmacao(conn, usuario["id"], agora)
                 conn.commit()
                 acao = "cadastro_duplicado"
-                if enviar:
+                if envio:
                     try:
-                        enviar_confirmacao_cadastro(usuario["id"], telefone)
+                        enviar_link_confirmacao_whatsapp(*envio)
                         acao = "confirmacao_reenviada"
                     except Exception as erro:
                         logger.error("Falha ao reenviar confirmacao para %s: %s",
                                      mascarar_telefone(telefone), erro_externo_seguro(erro))
                         acao = "confirmacao_reenvio_falhou"
                 database.registrar_cadastro_evento(
-                    conn, acao, usuario_id=usuario["id"] if usuario else None,
+                    conn, acao, usuario_id=usuario["id"],
                     telefone=telefone, detalhe="Solicitação repetida; cooldown por destinatário aplicado",
                 )
                 conn.commit()
@@ -382,10 +371,11 @@ def unsubscribe():
             conn.close()
 
 
+@public_routes.route("/c/<token>")
 @public_routes.route("/signup/confirm")
 @limiter.limit("30 per hour")
-def confirmar_cadastro():
-    token = request.args.get("token", "")
+def confirmar_cadastro(token=None):
+    token = token or request.args.get("token", "")
     try:
         usuario_id, telefone = validar_token_confirmacao(token)
     except TokenConfirmacaoExpirado:
@@ -440,7 +430,7 @@ def confirmar_cadastro():
                 usuario_id=usuario_id,
                 telefone=usuario["telefone"],
                 receber_whatsapp=1,
-                detalhe="Double opt-in confirmado por token assinado",
+                detalhe="Double opt-in confirmado por link",
             )
             conn.commit()
 

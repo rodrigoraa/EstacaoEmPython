@@ -24,6 +24,7 @@ PUBLIC_BASE_URL = public_base_url()
 logger = logging.getLogger(__name__)
 
 INTERVALO = 15
+INTERVALO_LEITURAS_VENTO_SEGUNDOS = 60  # Cadência dos registros da estação, independente da fila.
 
 
 def configuracao_alertas():
@@ -86,6 +87,8 @@ def estado_alertas_padrao(data=""):
         "vento_observacao_inicio": None,
         "vento_observacao_maxima": 0.0,
         "vento_observacao_maxima_em": None,
+        "vento_observacao_retroativa": False,
+        "vento_ultima_leitura": None,
         "aguardando_reset_chuva": False,
         "chuva_base_virada": 0.0,
         "confirmacoes": {},
@@ -167,6 +170,13 @@ def montar_mensagem_alerta(usuario, mensagem):
     )
 
 
+def montar_mensagem_vento(_usuario, mensagem):
+    return (
+        f"{mensagem}\n\n📍 Distrito de São José – Vicentina/MS\n\n"
+        f"Para mais informações, acesse:\n{PUBLIC_BASE_URL}"
+    )
+
+
 def enfileirar_alerta_usuario(conn, usuario, telefone, mensagem, evento_id=None, prioridade=50):
     return alert_queue_service.enfileirar_alerta_usuario(
         conn, usuario, telefone, mensagem, evento_id, prioridade
@@ -180,8 +190,9 @@ def enviar_alerta(mensagem, evento=None):
     database.garantir_tabela_alertas_eventos(conn)
     conn.commit()
     try:
+        formatar = montar_mensagem_vento if evento and evento.get("tipo") == "vento" else montar_mensagem_alerta
         resultado = alert_queue_service.enfileirar_alerta(
-            conn, mensagem, evento, montar_mensagem_alerta=montar_mensagem_alerta,
+            conn, mensagem, evento, montar_mensagem_alerta=formatar,
             enfileirar_alerta_usuario=enfileirar_alerta_usuario, atomico=False,
         )
         conn.commit()
@@ -415,6 +426,53 @@ def limpar_observacao_vento(estado):
     estado["vento_observacao_inicio"] = None
     estado["vento_observacao_maxima"] = 0.0
     estado["vento_observacao_maxima_em"] = None
+    estado["vento_observacao_retroativa"] = False
+
+
+def comunicar_vento(estado, nivel, rajada, horario, retrospectivo):
+    titulos = {
+        1: "🌬️ *ALERTA DE VENTO FORTE*",
+        2: "🌪️ *ALERTA DE VENTO MUITO FORTE*",
+        3: "🚨 *ALERTA CRÍTICO — VENTO EXTREMO*",
+    }
+    classes = {1: "Vento forte", 2: "Vento muito forte", 3: "Vento extremo"}
+    titulo = "🌬️ *INFORMATIVO METEOROLÓGICO*" if retrospectivo else titulos[nivel]
+    velocidade = f"{rajada:.1f}".removesuffix(".0").replace(".", ",")
+    descricao = "rajada de vento" if retrospectivo else "rajada"
+    partes = [titulo, f"A estação meteorológica registrou uma {descricao} de *{velocidade} km/h*."]
+    instante = parse_datetime(horario, assume_utc=False)
+    if instante:
+        partes.append(f"🕐 Horário: {instante:%Hh%M}")
+    if retrospectivo:
+        partes.append(f"📊 Classificação: {classes[nivel]}")
+    if marcar_alerta_enviado(
+        estado, "nivel_vento", nivel, "\n\n".join(partes),
+        valor=rajada, unidade="km/h", ocorrido_em_local=horario,
+    ):
+        limpar_observacao_vento(estado)
+        salvar_estado(estado)
+
+
+def identificar_rajada(dados, rajada, anterior):
+    """Uma máxima recuperada não herda o horário da leitura que a revelou."""
+    leitura = dados.get("station_data_hora_local")
+    if rajada == dados["rajada"]:
+        return leitura, False
+    pico = dados.get("rajada_max_em") if rajada == dados.get("rajada_max") else None
+    if not pico:
+        return None, True
+    if pico == leitura:
+        return pico, False
+    # Uma máxima entre leituras consecutivas pertence ao ciclo normal.
+    # Se faltaram leituras, o pico anterior à retomada é retrospectivo.
+    fim = parse_datetime(leitura, assume_utc=False)
+    instante = parse_datetime(pico, assume_utc=False)
+    ciclo_normal = (
+        anterior is not None and instante is not None and fim is not None
+        and anterior < instante <= fim
+        and (fim - anterior).total_seconds() <= INTERVALO_LEITURAS_VENTO_SEGUNDOS
+    )
+    return pico, not ciclo_normal
 
 
 def processar_alerta_vento(
@@ -423,39 +481,21 @@ def processar_alerta_vento(
     ocorrido_em_local,
     vento_valido,
     config,
+    dados_vento=None,
 ):
     if not vento_valido:
         return
 
-    if rajada >= config["vento_3"] and estado["nivel_vento"] < 3:
-        msg = f"🌪️ *ALERTA CRÍTICO: Vento Extremo!*\nRajadas violentas de *{rajada:.1f} km/h*."
-        if marcar_alerta_enviado(
-            estado,
-            "nivel_vento",
-            3,
-            msg,
-            valor=rajada,
-            unidade="km/h",
-            ocorrido_em_local=ocorrido_em_local,
-        ):
-            limpar_observacao_vento(estado)
-            salvar_estado(estado)
-        return
+    retrospectivo = False
+    anterior = parse_datetime(estado.get("vento_ultima_leitura"), assume_utc=False)
+    leitura = parse_datetime(ocorrido_em_local, assume_utc=False)
+    if dados_vento is not None:
+        ocorrido_em_local, retrospectivo = identificar_rajada(dados_vento, rajada, anterior)
 
-    if rajada >= config["vento_2"] and estado["nivel_vento"] < 2:
-        msg = f"🌪️ *ALERTA FORTE: Vento Muito Forte!*\nRajadas de *{rajada:.1f} km/h*."
-        if marcar_alerta_enviado(
-            estado,
-            "nivel_vento",
-            2,
-            msg,
-            valor=rajada,
-            unidade="km/h",
-            ocorrido_em_local=ocorrido_em_local,
-        ):
-            limpar_observacao_vento(estado)
-            salvar_estado(estado)
-        return
+    for nivel in (3, 2):
+        if rajada >= config[f"vento_{nivel}"] and estado["nivel_vento"] < nivel:
+            comunicar_vento(estado, nivel, rajada, ocorrido_em_local, retrospectivo)
+            return
 
     if estado["nivel_vento"] >= 1:
         if estado.get("vento_observacao_inicio"):
@@ -479,6 +519,7 @@ def processar_alerta_vento(
         ).isoformat()
         estado["vento_observacao_maxima"] = rajada
         estado["vento_observacao_maxima_em"] = ocorrido_em_local
+        estado["vento_observacao_retroativa"] = retrospectivo
         alterado = True
         log(
             "Rajada acima do nivel 1; iniciando janela de observacao "
@@ -487,6 +528,7 @@ def processar_alerta_vento(
     elif rajada > valor_float(estado.get("vento_observacao_maxima")):
         estado["vento_observacao_maxima"] = rajada
         estado["vento_observacao_maxima_em"] = ocorrido_em_local
+        estado["vento_observacao_retroativa"] = retrospectivo
         alterado = True
 
     if alterado:
@@ -498,19 +540,16 @@ def processar_alerta_vento(
         return
 
     rajada_maxima = valor_float(estado.get("vento_observacao_maxima"), rajada)
-    maxima_em = estado.get("vento_observacao_maxima_em") or ocorrido_em_local
-    msg = f"🌬️ *ALERTA: Vento Forte!*\nRajadas de *{rajada_maxima:.1f} km/h*."
-    if marcar_alerta_enviado(
-        estado,
-        "nivel_vento",
-        1,
-        msg,
-        valor=rajada_maxima,
-        unidade="km/h",
-        ocorrido_em_local=maxima_em,
-    ):
-        limpar_observacao_vento(estado)
-        salvar_estado(estado)
+    # Uma janela interrompida não deve gerar um alerta atual horas depois.
+    janela_interrompida = (
+        anterior is not None and leitura is not None and segundos_necessarios > 0
+        and (leitura - anterior).total_seconds() > segundos_necessarios
+        and retrospectivo
+    )
+    comunicar_vento(
+        estado, 1, rajada_maxima, estado.get("vento_observacao_maxima_em"),
+        estado.get("vento_observacao_retroativa", False) or janela_interrompida,
+    )
 
 
 def verificar_alertas(
@@ -524,6 +563,7 @@ def verificar_alertas(
     ocorrido_em_local=None,
     validade_alertas=None,
     chuva_leitura=None,
+    dados_vento=None,
 ):
     estado = carregar_estado()
     hoje = data_referencia or data_local()
@@ -639,6 +679,7 @@ def verificar_alertas(
         ocorrido_em_local,
         validade.get("vento", False),
         config,
+        dados_vento,
     )
 
     if validade.get("umidade") and umidade <= config["umidade_2"] and estado["nivel_umidade"] < 2:
@@ -716,12 +757,13 @@ def executar():
             ocorrido_em_local=dados.get("station_data_hora_local"),
             validade_alertas=dados.get("validade_alertas"),
             chuva_leitura=chuva_leitura,
+            dados_vento=dados,
         )
 
         estado = carregar_estado()
-        if estado.get("rajada_max_nuvem") != rajada_corrigida:
-            estado["rajada_max_nuvem"] = rajada_corrigida
-            salvar_estado(estado)
+        estado["vento_ultima_leitura"] = dados.get("station_data_hora_local")
+        estado["rajada_max_nuvem"] = rajada_corrigida
+        salvar_estado(estado)
 
     except Exception as e:
         log(f"❌ Erro {e}")

@@ -118,6 +118,7 @@ class AlertasWorkerTest(unittest.TestCase):
             ocorrido_em_local="2026-07-19T12:00:00-04:00",
             validade_alertas=dados["validade_alertas"],
             chuva_leitura=2.0,
+            dados_vento=dados,
         )
 
     def test_enviar_alerta_enfileira_para_usuario_inscrito(self):
@@ -334,7 +335,8 @@ class AlertasWorkerTest(unittest.TestCase):
 
         self.assertEqual(
             mensagens,
-            ["🌬️ *ALERTA: Vento Forte!*\nRajadas de *46.2 km/h*."],
+            ["🌬️ *ALERTA DE VENTO FORTE*\n\nA estação meteorológica registrou uma rajada "
+             "de *46,2 km/h*.\n\n🕐 Horário: 12h01"],
         )
         self.assertEqual(eventos[0]["valor"], 46.2)
         self.assertEqual(
@@ -364,7 +366,7 @@ class AlertasWorkerTest(unittest.TestCase):
 
         self.assertEqual(
             mensagens,
-            ["🌪️ *ALERTA FORTE: Vento Muito Forte!*\nRajadas de *72.0 km/h*."],
+            ["🌪️ *ALERTA DE VENTO MUITO FORTE*\n\nA estação meteorológica registrou uma rajada de *72 km/h*."],
         )
         estado = self.updater.carregar_estado()
         self.assertEqual(estado["nivel_vento"], 2)

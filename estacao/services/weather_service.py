@@ -58,6 +58,22 @@ def campo_numerico_valido(raw, chave, minimo, maximo):
     return minimo <= valor <= maximo
 
 
+def horario_maxima_vento(raw, leitura_local):
+    """Aceitar o horário de uma máxima somente se o valor e o dia coincidirem."""
+    hl = raw.get("hl")
+    pico = hl.get("maxdailygust") if isinstance(hl, dict) else None
+    if not isinstance(pico, dict) or not leitura_local:
+        return None
+    horario = pico.get("ht")
+    if (not isinstance(horario, (int, float))
+            or not 0 < horario <= raw["dateutc"]
+            or not campo_numerico_valido(raw, "maxdailygust", 0, 200)
+            or valor_numerico(pico, "h", None) != valor_numerico(raw, "maxdailygust")):
+        return None
+    _, local = dados_tempo_estacao(horario)
+    return local if local[:10] == leitura_local[:10] else None
+
+
 def obter_dados(persistir_bruto=True):
 
     try:
@@ -134,6 +150,7 @@ def obter_dados(persistir_bruto=True):
         "vento": vento,
         "rajada": rajada,
         "rajada_max": rajada_max,
+        "rajada_max_em": horario_maxima_vento(raw, station_data_hora_local),
         "vento_dir": vento_dir,
         "chuva_rate": chuva_rate,
         "chuva_evento": chuva_evento,

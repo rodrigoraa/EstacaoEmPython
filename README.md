@@ -26,7 +26,7 @@ A indicação visual de possível tempestade usa `chuva_rate` atual e rajada atu
 
 ## Imagens para Status e Stories
 
-Na página inicial, **Gerar story** abre a prévia. No celular, use o botão flutuante com ícone de imagem no canto inferior direito. Todos os modelos geram imagens verticais em PNG de **1080 × 1920 pixels (9:16)** com a logo oficial da escola. **Tempo Agora** mostra temperatura, sensação térmica, umidade, vento e chuva do dia.
+Na página inicial, **Gerar story** abre a prévia. No computador e no celular, use o botão flutuante com ícone de imagem no canto inferior direito. Todos os modelos geram imagens verticais em PNG de **1080 × 1920 pixels (9:16)** com a logo oficial da escola. **Tempo Agora** mostra temperatura, sensação térmica, umidade, vento e chuva do dia.
 
 **Temperatura** mostra a leitura atual, a sensação térmica e as temperaturas mínima e máxima do dia da leitura. O título é **ALERTA DE CALOR** ou **ALERTA DE FRIO** quando o estado de alertas do dia confirma o respectivo aviso e a leitura é recente. Sem confirmação, com estados conflitantes ou com leitura antiga, o título é **BOLETIM DE TEMPERATURA**. Gerar a imagem não altera os limites nem envia avisos.
 
@@ -170,6 +170,10 @@ Ative `TRUST_PROXY=true` somente quando a aplicação aceitar tráfego exclusiva
 | `ALERTA_CHUVA_NIVEL_5` | `150` mm |
 
 Também permanecem os limites `ALERTA_CALOR_*`, `ALERTA_FRIO_*`, `ALERTA_VENTO_*`, `ALERTA_UMIDADE_*` e `ALERTA_CONFIRMACOES_NIVEL_1` já usados pelo updater.
+
+Os avisos de vento usam o horário local da ocorrência. A rajada da leitura atual e as máximas registradas entre duas leituras consecutivas da estação (até 60 segundos entre registros) geram alertas normais. Uma máxima anterior à retomada da coleta gera um informativo com a classificação do vento. A espera na fila do WhatsApp não muda a mensagem.
+
+O horário da máxima vem de `lastData.hl.maxdailygust.ht` quando o valor `h` corresponde a `maxdailygust`, no mesmo dia local e até a hora da leitura. Sem horário confiável, o informativo omite a hora. A recuperação depende da máxima diária disponível na Ambient Weather e não reconstrói dias anteriores. A janela do nível 1 continua em três minutos por padrão. Os níveis 2 e 3 entram na fila imediatamente. Cada nível comunicado, inclusive por informativo, impede a repetição desse nível e dos inferiores no mesmo dia.
 
 ### Radar REDEMET Jaraguari
 

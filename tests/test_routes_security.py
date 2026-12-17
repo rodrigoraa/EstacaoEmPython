@@ -180,6 +180,17 @@ class RotasSegurancaTest(unittest.TestCase):
                 self.assertEqual(resposta.headers["X-Content-Type-Options"], "nosniff")
                 self.assertIn("frame-ancestors", resposta.headers["Content-Security-Policy"])
 
+    def test_mapa_google_permitido_apenas_em_sobre(self):
+        sobre = self.client.get("/sobre")
+        mapa = "https://www.google.com/maps/embed"
+        self.assertIn(f'src="{mapa}?', sobre.get_data(as_text=True))
+        csp = sobre.headers["Content-Security-Policy"]
+        self.assertIn(f"frame-src 'self' {mapa};", csp)
+        self.assertIn("default-src 'self';", csp)
+        self.assertIn("frame-ancestors 'self';", csp)
+        for rota in ("/", "/admin", "/historico"):
+            self.assertNotIn("google.com", self.client.get(rota).headers["Content-Security-Policy"])
+
     def test_admin_csrf_senha_e_sessao(self):
         login = self.client.get("/admin")
         token = re.search(rb'name="csrf_token" value="([^"]+)"', login.data).group(1).decode()

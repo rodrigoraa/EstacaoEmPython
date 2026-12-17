@@ -110,11 +110,13 @@ def create_app(config_override=None):
             "Permissions-Policy", "camera=(), microphone=(), geolocation=()"
         )
         response.headers.setdefault("X-Frame-Options", "SAMEORIGIN")
+        mapa = " https://www.google.com/maps/embed" if request.endpoint == "public.sobre" else ""
         response.headers.setdefault(
             "Content-Security-Policy",
             f"default-src 'self'; script-src 'self' 'nonce-{getattr(g, 'csp_nonce', '')}'; "
             "style-src 'self' 'unsafe-inline'; img-src 'self' data:; "
             "font-src 'self'; connect-src 'self'; frame-ancestors 'self'; "
+            f"frame-src 'self'{mapa}; "
             "base-uri 'self'; object-src 'none'; form-action 'self'",
         )
         if (response.mimetype == "text/html" or request.blueprint in {

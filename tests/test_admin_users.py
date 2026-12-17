@@ -19,6 +19,7 @@ sys.path.insert(0, str(ESTACAO_DIR))
 class AdminUsuariosTest(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
         os.environ["ESTACAO_DB"] = str(Path(self.tmp.name) / "estacao_teste.db")
         os.environ["ADMIN_PASSWORD"] = "senha-teste"
 
@@ -48,7 +49,6 @@ class AdminUsuariosTest(unittest.TestCase):
         self.client = self.app.test_client()
 
     def tearDown(self):
-        self.tmp.cleanup()
         os.environ.pop("ESTACAO_DB", None)
         os.environ.pop("ADMIN_PASSWORD", None)
 
@@ -73,6 +73,29 @@ class AdminUsuariosTest(unittest.TestCase):
         usuario_id = cursor.lastrowid
         conn.close()
         return usuario_id
+
+    def test_envio_incerto_exige_admin_csrf_e_decisao_unica(self):
+        conn = self.abrir_banco()
+        self.addCleanup(conn.close)
+        conn.executemany("""INSERT INTO alertas_fila (telefone,mensagem,status,tentativas)
+                             VALUES ('5567999999999',?,'incerto',1)""", [("Aviso A",), ("Aviso B",)])
+        conn.commit()
+        url = "/admin/envios/1/conferir"
+        dados = {"csrf_token": "csrf-teste", "decisao": "enviado", "tentativas": "1"}
+        self.assertEqual(self.client.post(url, data=dados).status_code, 302)
+        self.autenticar_admin()
+        self.assertEqual(self.client.post(url, data={"decisao": "enviado"}).status_code, 403)
+        pagina = self.client.get("/admin?aba=envios").get_data(as_text=True)
+        self.assertIn("Aviso A", pagina)
+        self.assertIn("Recolocar na fila", pagina)
+        self.assertEqual(conn.execute("SELECT status FROM alertas_fila WHERE id=1").fetchone()[0], "incerto")
+        self.client.post(url, data=dados)
+        dados["decisao"] = "reenviar"
+        self.client.post(url, data=dados)
+        self.client.post("/admin/envios/2/conferir", data=dados)
+        self.assertEqual([r[0] for r in conn.execute("SELECT status FROM alertas_fila ORDER BY id")],
+                         ["enviado", "pendente"])
+        self.assertEqual(conn.execute("SELECT COUNT(*) FROM alertas_envios").fetchone()[0], 2)
 
     def test_admin_edita_usuario_e_registra_evento(self):
         usuario_id = self.cadastrar_usuario()

@@ -16,11 +16,21 @@ Se a configuração antiga mantiver `ALERTA_CHUVA_NIVEL_3=100` e o nível 4 tamb
 
 O updater soma os incrementos medidos pela estação e encerra o evento após uma hora sem chuva observada. Uma leitura inválida ou uma lacuna superior a dez minutos interrompe a confirmação da pausa. O estado persiste no SQLite entre reinícios e na virada do dia. Na primeira execução, a leitura válida inicial serve de referência para evitar alertas retroativos.
 
+Se o contador subir após mais de dez minutos sem medição válida de chuva, o sistema separa os episódios e cancela alertas pendentes da chuva anterior. Se o aumento atingir o primeiro limite configurado (30 mm por padrão), o WhatsApp envia um informativo com o intervalo entre as leituras e o acumulado total do dia. Quando os volumes coincidem, a mensagem mostra a quantidade uma única vez. O intervalo não indica a duração da chuva. Uma hora ou mais sem coleta e sem aumento do contador também separa os episódios, sem gerar aviso de encerramento.
+
+Na retomada após a meia-noite, o informativo cobre apenas o dia atual. Uma queda no contador ou a mínima diária de zero informada pela estação confirma a virada. Sem confirmação, o sistema desconta o último valor de ontem para evitar contar a mesma chuva duas vezes.
+
+A coleta descarta leituras sem horário válido, com mais de dez minutos de atraso ou mais de um minuto no futuro. O processamento ignora leituras repetidas ou fora de ordem. Após mais de dez minutos sem coleta, calor, frio e umidade exigem novas leituras consecutivas para confirmar o nível 1. O tempo na fila do WhatsApp não altera essas regras.
+
 Somente o volume da chuva em andamento dispara alertas. Cada nível gera no máximo um aviso por evento. Se uma leitura ultrapassar vários limites, vale o mais alto. Os avisos mais graves substituem os pendentes da mesma chuva. Três chuvas separadas de 40 mm geram três avisos de nível 1, mesmo que o total do dia chegue a 120 mm.
 
-Os boletins de WhatsApp mostram a localização, o volume em milímetros, o início, a duração e o horário local da leitura. O primeiro aviso de outra chuva no mesmo dia destaca “NOVA CHUVA”. O total diário aparece apenas como informação adicional a partir da segunda chuva ou quando o evento atravessa a meia-noite.
+Os boletins de chuva no WhatsApp mostram a localização, o volume em milímetros, o início e a duração. O boletim de encerramento também mostra o horário de término. O primeiro aviso de outra chuva no mesmo dia destaca “NOVA CHUVA”. O total diário aparece apenas como informação adicional a partir da segunda chuva ou quando o evento atravessa a meia-noite.
 
-Após uma hora confirmada sem novos incrementos, o sistema cancela avisos pendentes do evento encerrado. O boletim “CHUVA ENCERRADA” é enviado uma única vez por evento aos inscritos ainda ativos cujo número teve pelo menos um aviso da mesma chuva marcado como enviado até a confirmação. O término corresponde à última precipitação registrada. A duração exclui a hora de espera. Chuvas abaixo do primeiro limite não geram mensagem de encerramento.
+Após uma hora confirmada sem novos incrementos, o sistema cancela avisos pendentes do evento encerrado. O boletim “CHUVA ENCERRADA” é enviado uma única vez por evento aos inscritos ainda ativos cujo número teve pelo menos um aviso da mesma chuva marcado como enviado até a confirmação. O término corresponde à última precipitação registrada. A duração exclui a hora de espera. Chuvas abaixo do primeiro limite não geram mensagem de encerramento. Se voltar a chover, o primeiro aumento do contador cancela os encerramentos ainda pendentes, mesmo que a nova chuva não alcance 30 mm.
+
+Os alertas de calor, frio e umidade descrevem o registro no passado e mostram o horário local da leitura que disparou o aviso. A normalização das condições durante o envio preserva as mensagens pendentes. Os destinatários ainda inscritos recebem o mesmo texto, sem nome ou data. Temperatura e sensação térmica aparecem apenas quando as respectivas medições são válidas.
+
+Para vento, calor, frio e umidade, um nível superior substitui os avisos inferiores ainda na fila do mesmo episódio, por destinatário. Quem já recebeu um aviso continua elegível para o nível superior. Para iniciar outro episódio de frio, a temperatura e a sensação térmica precisam atingir juntas o limite de recuperação na mesma leitura válida (15 °C por padrão). A piora do frio continua gerando alertas superiores sem aguardar essa recuperação.
 
 A indicação visual de possível tempestade usa `chuva_rate` atual e rajada atual ou recente na mesma janela temporal. Os padrões são 10 mm/h, 60 km/h e 10 minutos.
 
@@ -303,18 +313,24 @@ Novos cadastros com WhatsApp entram como `pendente` e `receber_whatsapp=0`. O li
 
 O processo contínuo `workers/whatsapp_sender.py` verifica pendências a cada 30 segundos, com até um lembrete por ciclo. Configure o mesmo `PUBLIC_BASE_URL` e `ESTACAO_DB` na aplicação e no worker. Os modos `--once` e `--limite` processam apenas a fila de alertas.
 
-- Após 24 e 48 horas, o worker envia um lembrete se o link anterior expirou. A janela vai das 8h até antes das 18h em Cuiabá. Após uma interrupção, só a etapa atual pode ser enviada.
+- Após 24 e 48 horas, o worker envia um lembrete se o link anterior expirou. A janela vai das 8h até antes das 18h no horário de Mato Grosso do Sul. Após uma interrupção, só a etapa atual pode ser enviada.
 - O reenvio manual respeita o intervalo de cinco minutos e substitui o lembrete da etapa atual. Reservas persistem antes do envio. Uma falha ou reinício não dispara nova tentativa automática da mesma etapa.
 - Após 72 horas do cadastro original, nenhum link permite ativação. O próximo ciclo exclui pendências sem confirmação, mesmo com a Evolution desconectada. A limpeza remove eventos associados ao cadastro e registra `cadastro_expirado` sem dados pessoais. O mesmo número pode se cadastrar novamente.
 - Para atualizar, faça backup, execute `python init_db.py` em `estacao/` e reinicie a aplicação e o worker. A primeira execução também remove pendências antigas com pelo menos 72 horas. Para pendências sem data de criação, o prazo começa na migração.
 
 Cada processo valida apenas a configuração que utiliza; importar a aplicação não exige Evolution configurada. Telefones e nomes são mascarados nos logs e detalhes de erro externos são limitados/sanitizados.
 
-A fila mantém semântica at-least-once. Se a Evolution aceitar uma mensagem e a conexão cair antes da resposta, o sender não consegue provar a aceitação e uma retentativa pode duplicar o envio. Eliminar completamente essa ambiguidade depende de uma chave de idempotência aceita pelo provedor.
+### Recuperação da fila de alertas
+
+Nos avisos de vento, calor, frio e umidade, o sistema grava cada falha de inclusão em `alertas_inclusoes` junto com o evento. A recuperação usa o destinatário, o telefone, o texto e a prioridade originais. Cada reserva de envio tenta recuperar até 50 inclusões vencidas. Se a falha persistir, a próxima tentativa ocorre após 1, 5, 15 e depois 30 minutos, repetindo o último intervalo. O histórico preserva a falha inicial. A etapa de envio ainda verifica o consentimento e se outro aviso substituiu aquele alerta. Chuva e radar preservam suas transações atômicas.
+
+Uma reserva interrompida antes do envio volta à fila após o prazo de `WHATSAPP_ENVIANDO_EXPIRADO_MINUTOS` (10 minutos por padrão). Se a transmissão já começou e o processo caiu, o worker marca o envio como incerto após esse prazo. A mesma proteção vale para registros antigos em `enviando`. O tempo esgotado ao ler a resposta da Evolution gera conferência imediata. O prazo se aplica à operação interrompida, sem expirar o alerta. Nem `--retry-failed` repete automaticamente um envio incerto.
+
+Em **Admin > Envios de alertas**, abra **Envios para conferir** e verifique a conversa no WhatsApp. Use **Confirmar envio** se a mensagem já aparece ou **Recolocar na fila** se ela faltou. O painel mostra até 20 casos por vez e registra cada decisão. Sem confirmação do provedor, o servidor sozinho não consegue provar se houve entrega. Outros erros de conexão e falhas HTTP temporárias continuam sujeitos a novas tentativas e podem causar duplicidade caso a mensagem tenha sido aceita.
 
 ## Banco e migrations
 
-O SQLite usa WAL, `synchronous=FULL`, `busy_timeout` e foreign keys. O schema atual é a versão `11`, registrada na pequena tabela `schema_version`.
+O SQLite usa WAL, `synchronous=FULL`, `busy_timeout` e foreign keys. O schema atual é a versão `12`, registrada na pequena tabela `schema_version`.
 
 Execute a migration leve explicitamente antes de reiniciar os serviços:
 
@@ -322,6 +338,8 @@ Execute a migration leve explicitamente antes de reiniciar os serviços:
 cd estacao
 python init_db.py
 ```
+
+A versão 12 cria a tabela de recuperação de inclusões e seu índice. Preserve o banco e pare os processos da versão anterior antes de trocar o worker de envio. Para reverter, mantenha as tabelas e confira os registros em envio antes de iniciar o código antigo. Ele não conhece as reservas e conferências da versão 12 e pode repetir transmissões interrompidas.
 
 As migrations automáticas são aditivas e idempotentes:
 
@@ -466,8 +484,7 @@ O sender verifica a prontidão da Evolution antes de cada lote: a instância dev
 informar `open` em `/instance/connectionState/{instanceName}`. Enquanto a API
 estiver indisponível ou o WhatsApp conectando, o modo contínuo aguarda sem retirar
 mensagens da fila nem consumir tentativas. `--once` e `--limite` retornam código 1
-nessa condição para permitir nova execução após a recuperação. Falhas no POST
-depois da verificação continuam seguindo as retentativas existentes.
+nessa condição para permitir nova execução após a recuperação. Falhas temporárias no POST seguem as retentativas existentes, com a exceção de respostas de leitura que excedem o prazo e exigem conferência.
 
 Da raiz, os entrypoints por módulo são:
 

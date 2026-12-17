@@ -21,6 +21,7 @@ from config import env_str
 from admin_auth import admin_autenticado, encerrar_sessao_admin, iniciar_sessao_admin
 from csrf import gerar_csrf_token, validar_csrf
 from services.whatsapp_service import obter_configuracao_evolution
+from services.alert_queue_service import conferir_envio
 
 admin_routes = Blueprint("admin", __name__)
 
@@ -329,13 +330,15 @@ def obter_saude_sistema_admin(conn):
     ).fetchone()
 
     pendentes = totais_fila.get("pendente", 0)
-    enviando = totais_fila.get("enviando", 0)
+    enviando = totais_fila.get("enviando", 0) + totais_fila.get("reservado", 0)
+    incertos = totais_fila.get("incerto", 0)
+    inclusoes = conn.execute("SELECT COUNT(*) FROM alertas_inclusoes").fetchone()[0]
     falhou = totais_fila.get("falhou", 0)
 
     metricas_fila = conn.execute(
         """
         SELECT
-            MIN(CASE WHEN status IN ('pendente', 'enviando') THEN criado_em END) AS mais_antigo,
+            MIN(CASE WHEN status IN ('pendente', 'reservado', 'enviando') THEN criado_em END) AS mais_antigo,
             SUM(CASE WHEN status = 'falhou' AND atualizado_em >= datetime('now', '-1 day') THEN 1 ELSE 0 END) AS falhas_24h,
             AVG(CASE WHEN enviado_em IS NOT NULL
                 THEN (julianday(enviado_em) - julianday(criado_em)) * 86400 END) AS media_entrega_segundos
@@ -346,7 +349,7 @@ def obter_saude_sistema_admin(conn):
     minutos_item_antigo = minutos_desde(metricas_fila["mais_antigo"], assume_utc=True)
 
     coleta_ok = minutos_leitura is not None and minutos_leitura <= limite_atraso_minutos
-    fila_ok = pendentes == 0 and enviando == 0 and falhou == 0
+    fila_ok = not any((pendentes, enviando, falhou, incertos, inclusoes))
 
     if coleta_ok and fila_ok:
         status_geral = "ok"
@@ -370,6 +373,8 @@ def obter_saude_sistema_admin(conn):
         "fila_pendentes": pendentes,
         "fila_enviando": enviando,
         "fila_falhou": falhou,
+        "fila_incertos": incertos,
+        "fila_inclusoes": inclusoes,
         "fila_ok": fila_ok,
         "ultimo_envio": formatar_data_admin(ultimo_envio["data_hora"], assume_utc=True)
         if ultimo_envio
@@ -381,6 +386,28 @@ def obter_saude_sistema_admin(conn):
         "aguardando_reset_vento": bool(estado_alertas.get("aguardando_reset_vento")),
         "aguardando_reset_chuva": bool(estado_alertas.get("aguardando_reset_chuva")),
     }
+
+
+@admin_routes.route("/admin/envios/<int:id>/conferir", methods=["POST"])
+@limiter.limit("60 per minute")
+def conferir_envio_admin(id):
+    if not admin_autenticado():
+        return redirect(url_for("admin.admin"))
+    validar_csrf()
+    decisao = request.form.get("decisao")
+    tentativas = request.form.get("tentativas", type=int)
+    conn = database.get_db()
+    try:
+        alterado = conferir_envio(conn, id, tentativas, decisao)
+    finally:
+        conn.close()
+    if not alterado:
+        flash("Nenhuma alteração. Confira se esta tentativa ainda aguarda conferência.")
+    elif decisao == "enviado":
+        flash("Envio confirmado no histórico.")
+    else:
+        flash("Mensagem recolocada na fila para nova validação e envio.")
+    return redirect(url_for("admin.admin", aba="envios"))
 
 
 @admin_routes.route("/admin/deletar/<int:id>", methods=["POST"])
@@ -537,6 +564,7 @@ def admin():
     usuarios = []
     historico = []
     alertas = []
+    incertos = []
     eventos_alertas = []
     eventos_cadastro = []
     paginacao = None
@@ -610,6 +638,7 @@ def admin():
             "sem_destinatarios",
             "concluido",
             "concluido_com_falhas",
+            "aguardando_conferencia",
         }:
             filtro = "todos"
         filtros["filtro"] = filtro
@@ -632,7 +661,11 @@ def admin():
             conn, "alertas_eventos", pagina, por_pagina, where_sql, tuple(parametros)
         )
     elif aba_ativa == "envios":
-        if filtro not in {"todos", "enviado", "falhou"}:
+        incertos = conn.execute("""
+            SELECT id, nome, telefone, mensagem, tentativas, erro FROM alertas_fila
+            WHERE status='incerto' ORDER BY id LIMIT 20
+        """).fetchall()
+        if filtro not in {"todos", "enviado", "falhou", "incerto", "falha_inclusao", "reenfileirado"}:
             filtro = "todos"
         filtros["filtro"] = filtro
         condicoes = []
@@ -682,6 +715,7 @@ def admin():
         saude_sistema=saude_sistema,
         historico=preparar_historico_admin(historico),
         alertas=preparar_eventos_admin(alertas, assume_utc=True),
+        incertos=incertos,
         eventos_alertas=preparar_eventos_admin(eventos_alertas, assume_utc=True),
         eventos_cadastro=preparar_eventos_admin(eventos_cadastro, assume_utc=True),
         evolution_status=evolution_status,

@@ -227,6 +227,27 @@ class PersistenciaMeteorologicaTest(unittest.TestCase):
         self.assertTrue(local.endswith("-04:00"))
         self.assertEqual(formatar_local("2026-05-18 12:00:00", assume_utc=True), "18/05/2026 08:00:00")
 
+    def test_minima_da_chuva_exige_zero_no_dia_da_leitura(self):
+        from services import weather_service
+        agora = 1779100000000
+        _, local = weather_service.dados_tempo_estacao(agora)
+        for inicio, minimo in ((agora - 86400000, 0), (agora + 1, 0), (agora, 1), (None, 0)):
+            with self.subTest(inicio=inicio, minimo=minimo):
+                raw = {"dateutc": agora, "hl": {"dateutc": inicio, "dailyrainin": {"l": minimo}}}
+                self.assertFalse(weather_service.chuva_zerou_hoje(raw, local))
+
+    def test_horario_ausente_futuro_ou_antigo_nao_gera_leitura_operacional(self):
+        from services import weather_service
+        agora = int(time.time())
+        with mock.patch("time.time", return_value=agora), mock.patch.object(weather_service.requests, "get") as get:
+            for data in (None, "inválido", float("nan"), agora * 1000 + 60001, agora * 1000 - 600001):
+                with self.subTest(data=data):
+                    get.return_value.json.return_value = {"data": [{"lastData": {"dateutc": data}}]}
+                    self.assertIsNone(weather_service.obter_dados(persistir_bruto=False))
+            for data in (agora * 1000 + 60000, agora * 1000 - 600000):
+                get.return_value.json.return_value = {"data": [{"lastData": {"dateutc": data}}]}
+                self.assertIsNotNone(weather_service.obter_dados(persistir_bruto=False))
+
     def test_obter_dados_persiste_raw_antes_de_retornar(self):
         if "requests" not in sys.modules:
             sys.modules["requests"] = types.SimpleNamespace(get=mock.Mock())

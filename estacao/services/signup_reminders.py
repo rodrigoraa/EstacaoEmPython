@@ -1,20 +1,14 @@
 """Confirmação de WhatsApp e expiração de cadastros pendentes."""
 import logging
 from contextlib import closing
-from datetime import datetime, timedelta, timezone
+from datetime import datetime
 from typing import NamedTuple
-from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 import database
 import time_utils
 from config import public_url
 from services.subscriber_security import reservar_envio
 from signup_tokens import PRAZO_CADASTRO, emitir_link_curto, validade_segundos
-
-try:
-    CUIABA = ZoneInfo("America/Cuiaba")
-except ZoneInfoNotFoundError:
-    CUIABA = timezone(timedelta(hours=-4))
 
 logger = logging.getLogger(__name__)
 DIA = 86400
@@ -85,7 +79,7 @@ def preparar_confirmacao(conn, usuario_id, agora, *, automatico=False):
 def enviar_link_confirmacao_whatsapp(numero, link, expira, limite, etapa, nome):
     from services.whatsapp_service import enviar_whatsapp
 
-    prazo = datetime.fromtimestamp(expira, CUIABA).strftime("%d/%m às %H:%M")
+    prazo = datetime.fromtimestamp(expira, time_utils.LOCAL_TZ).strftime("%d/%m às %H:%M")
     texto = "Confirme seu cadastro para receber nossos alertas meteorológicos."
     if etapa:
         primeiro = nome.split()[0] if nome.strip() else ""
@@ -95,13 +89,13 @@ def enviar_link_confirmacao_whatsapp(numero, link, expira, limite, etapa, nome):
                             "Este é o último lembrete para confirmar seu cadastro nos alertas meteorológicos.")
     aviso = ""
     if etapa == 2:
-        fim = datetime.fromtimestamp(limite, CUIABA).strftime("%d/%m às %H:%M")
+        fim = datetime.fromtimestamp(limite, time_utils.LOCAL_TZ).strftime("%d/%m às %H:%M")
         aviso = (f"⚠️ Sem confirmação, seu cadastro será excluído automaticamente em {fim}. "
                  "Você poderá se cadastrar novamente.\n\n")
     enviar_whatsapp(numero, (
         "🌦️ *Estação Meteorológica EE São José*\n\n"
         f"{texto}\n\n👇 *Confirme seu cadastro*\n{link}\n\n"
-        f"⏳ Link válido até {prazo} (horário de Cuiabá).\n\n"
+        f"⏳ Link válido até {prazo} (horário de Mato Grosso do Sul).\n\n"
         f"{aviso}Se você não solicitou este cadastro, ignore esta mensagem."
     ))
 
@@ -114,7 +108,7 @@ def processar_pendencias(pronta=True):
         agora = int(instante.timestamp())
         total = excluir_expirados(conn, agora)
         envio = None
-        if pronta and 8 <= instante.astimezone(CUIABA).hour < 18:
+        if pronta and 8 <= instante.astimezone(time_utils.LOCAL_TZ).hour < 18:
             candidato = conn.execute("""
                 SELECT id FROM usuarios
                 WHERE status_cadastro = 'pendente' AND confirmado_em IS NULL

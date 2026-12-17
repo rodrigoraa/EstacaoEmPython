@@ -9,7 +9,7 @@ from config import env_str
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 DATABASE = os.environ.get("ESTACAO_DB", os.path.join(BASE_DIR, "estacao.db"))
 ALERT_STATE_KEY = "principal"
-SCHEMA_VERSION = 11
+SCHEMA_VERSION = 12
 logger = logging.getLogger(__name__)
 
 
@@ -157,6 +157,19 @@ def garantir_tabela_alertas_envios(conn):
 
 
 def garantir_tabela_alertas_fila(conn):
+    # Apenas os destinatários cuja inclusão falhou. A mesma transação salva o evento.
+    conn.execute("""
+        CREATE TABLE IF NOT EXISTS alertas_inclusoes (
+            evento_id TEXT NOT NULL, usuario_id INTEGER NOT NULL,
+            nome TEXT, telefone TEXT NOT NULL, mensagem TEXT NOT NULL,
+            prioridade INTEGER NOT NULL, tentativas INTEGER NOT NULL DEFAULT 1,
+            erro TEXT NOT NULL, proxima_tentativa_em TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+            criado_em TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+            PRIMARY KEY (evento_id, usuario_id)
+        )
+    """)
+    conn.execute("""CREATE INDEX IF NOT EXISTS idx_alertas_inclusoes_proxima
+                    ON alertas_inclusoes(proxima_tentativa_em)""")
     tabela_nova = not tabela_existe(conn, "alertas_fila")
     conn.execute("""
     CREATE TABLE IF NOT EXISTS alertas_fila (

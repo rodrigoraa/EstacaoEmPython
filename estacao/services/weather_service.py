@@ -1,8 +1,9 @@
-import os
 import logging
+import os
+import time
+from datetime import datetime
 
 import requests
-from datetime import datetime
 
 from persistence import (
     dados_tempo_estacao,
@@ -74,6 +75,20 @@ def horario_maxima_vento(raw, leitura_local):
     return local if local[:10] == leitura_local[:10] else None
 
 
+def chuva_zerou_hoje(raw, leitura_local):
+    """Confere se a estação registrou o contador em zero neste dia local."""
+    hl = raw.get("hl")
+    if not isinstance(hl, dict) or not leitura_local:
+        return False
+    chuva = hl.get("dailyrainin")
+    inicio = hl.get("dateutc")
+    if (not isinstance(chuva, dict) or valor_numerico(chuva, "l", None) != 0
+            or not isinstance(inicio, (int, float)) or not 0 < inicio <= raw["dateutc"]):
+        return False
+    _, local = dados_tempo_estacao(inicio)
+    return local[:10] == leitura_local[:10]
+
+
 def obter_dados(persistir_bruto=True):
 
     try:
@@ -106,14 +121,10 @@ def obter_dados(persistir_bruto=True):
 
     timestamp = raw.get("dateutc")
 
-    if timestamp:
-        import time
-
-        agora = int(time.time() * 1000)
-
-        if agora - timestamp > 600000:
-            logger.warning("Ambient Weather retornou leitura com mais de 10 minutos")
-            return None
+    agora = int(time.time() * 1000)
+    if not isinstance(timestamp, (int, float)) or not agora - 600000 <= timestamp <= agora + 60000:
+        logger.warning("Leitura Ambient Weather sem horário válido ou fora da janela de coleta")
+        return None
 
     temp_f = valor_numerico(raw, "tempf", 32)
     temp = f_to_c(temp_f)
@@ -155,6 +166,7 @@ def obter_dados(persistir_bruto=True):
         "chuva_rate": chuva_rate,
         "chuva_evento": chuva_evento,
         "chuva_hoje": chuva_hoje,
+        "chuva_zerou_hoje": chuva_zerou_hoje(raw, station_data_hora_local),
         "bateria": extrair_bateria(raw),
         "sinal": extrair_sinal(raw),
         "validade_alertas": {

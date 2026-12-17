@@ -13,7 +13,7 @@ import database
 from services import alert_queue_service, rain_event_alerts
 from acumulados import valor_float
 from persistence import salvar_historico_clima
-from time_utils import agora_local, data_local, parse_datetime
+from time_utils import agora_local, data_local, para_local, parse_datetime
 from services.weather_service import obter_dados
 from config import env_float, env_int, public_base_url
 from logging_utils import configurar_logging
@@ -170,7 +170,7 @@ def montar_mensagem_alerta(usuario, mensagem):
     )
 
 
-def montar_mensagem_vento(_usuario, mensagem):
+def montar_mensagem_estacao(_usuario, mensagem):
     return (
         f"{mensagem}\n\n📍 Distrito de São José – Vicentina/MS\n\n"
         f"Para mais informações, acesse:\n{PUBLIC_BASE_URL}"
@@ -188,13 +188,17 @@ def enviar_alerta(mensagem, evento=None):
     conn = database.get_db()
     database.garantir_tabela_alertas_fila(conn)
     database.garantir_tabela_alertas_eventos(conn)
+    database.garantir_tabela_alertas_envios(conn)
     conn.commit()
     try:
-        formatar = montar_mensagem_vento if evento and evento.get("tipo") == "vento" else montar_mensagem_alerta
+        registro_local = evento and evento.get("tipo") in {"vento", "calor", "frio", "umidade"}
+        formatar = montar_mensagem_estacao if registro_local else montar_mensagem_alerta
         resultado = alert_queue_service.enfileirar_alerta(
             conn, mensagem, evento, montar_mensagem_alerta=formatar,
             enfileirar_alerta_usuario=enfileirar_alerta_usuario, atomico=False,
         )
+        if evento and resultado["enfileirados"]:
+            alert_queue_service.cancelar_niveis_inferiores(conn, evento["evento_id"])
         conn.commit()
         return resultado
     except Exception:
@@ -218,7 +222,11 @@ def marcar_alerta_enviado(
     tipo = chave_nivel.replace("nivel_", "")
     ciclo = int(estado.get(f"ciclo_{tipo}", 0) or 0)
     data_referencia = estado.get("data") or data_local()
-    evento_id = f"{data_referencia}:{tipo}:{nivel}:{ciclo}"
+    # Uma escalada após a meia-noite pertence ao mesmo ciclo até o rearme.
+    data_ciclo = data_referencia
+    if estado.get(chave_nivel, 0) > 0:
+        data_ciclo = estado.get(f"data_ciclo_{tipo}") or data_referencia
+    evento_id = f"{data_ciclo}:{tipo}:{nivel}:{ciclo}"
     prioridade = 100 if nivel >= 3 else 80 if nivel == 2 else 50
 
     resultado = enviar_alerta(
@@ -236,8 +244,9 @@ def marcar_alerta_enviado(
         },
     )
 
-    if resultado["enfileirados"] > 0 or resultado.get("duplicado"):
+    if resultado["enfileirados"] or resultado.get("falhas") or resultado.get("duplicado"):
         estado[chave_nivel] = nivel
+        estado[f"data_ciclo_{tipo}"] = data_ciclo
         if atualizacoes:
             estado.update(atualizacoes)
         salvar_estado(estado)
@@ -250,7 +259,7 @@ def marcar_alerta_enviado(
     return False
 
 
-def atualizar_estado_rearme_frio(estado, temp):
+def atualizar_estado_rearme_frio(estado, temp, sensacao):
     if estado["nivel_frio"] <= 0 and not estado.get("frio_rearmado"):
         return
 
@@ -262,14 +271,15 @@ def atualizar_estado_rearme_frio(estado, temp):
         temp_max = temp
         alterado = True
 
-    if estado["nivel_frio"] > 0 and temp_max >= configuracao_alertas()["frio_rearme"]:
+    limite = configuracao_alertas()["frio_rearme"]
+    if (estado["nivel_frio"] > 0 and sensacao is not None
+            and temp >= limite and sensacao >= limite):
         estado["nivel_frio"] = 0
         estado["frio_rearmado"] = True
         estado["ciclo_frio"] = int(estado.get("ciclo_frio", 0) or 0) + 1
         alterado = True
         log(
-            "Alerta de frio rearmado apos temperatura subir "
-            f"para {temp_max:.1f}°C."
+            f"Alerta de frio rearmado: temperatura {temp:.1f}°C e sensação {sensacao:.1f}°C."
         )
 
     if alterado:
@@ -282,18 +292,29 @@ def formatar_temperatura_alerta(valor):
             Decimal("1"), rounding=ROUND_HALF_UP
         )
     except (InvalidOperation, TypeError, ValueError):
-        return f"{valor}°C"
+        return f"{valor} °C"
 
-    return f"{temperatura}°C"
+    return f"{temperatura} °C"
 
 
-def mensagem_frio(titulo, texto_base, temp, sensacao, estado):
-    return (
-        f"{titulo}!*\n"
-        f"Registrados *{formatar_temperatura_alerta(temp)}*\n"
-        f"Sensação térmica de *{formatar_temperatura_alerta(sensacao)}*.\n"
-        f"{texto_base}"
-    )
+def mensagem_registro(titulo, registro, ocorrido_em_local):
+    instante = para_local(ocorrido_em_local, assume_utc=False)
+    horario = ""
+    if instante:
+        preposicao = "à" if instante.hour == 1 else "às"
+        horario = f" {preposicao} *{instante:%Hh%M}*"
+    return f"{titulo}\n\nA estação meteorológica registrou {registro}{horario}."
+
+
+def mensagem_temperatura(titulo, temp, sensacao, ocorrido_em_local):
+    if temp is None:
+        registro = f"sensação térmica de *{formatar_temperatura_alerta(sensacao)}*"
+        return mensagem_registro(titulo, registro, ocorrido_em_local)
+    registro = f"uma temperatura de *{formatar_temperatura_alerta(temp)}*"
+    mensagem = mensagem_registro(titulo, registro, ocorrido_em_local)
+    if sensacao is not None:
+        mensagem += f"\nA sensação térmica foi de *{formatar_temperatura_alerta(sensacao)}*."
+    return mensagem
 
 
 def estado_alertas_novo_dia(estado_anterior, hoje):
@@ -304,6 +325,10 @@ def estado_alertas_novo_dia(estado_anterior, hoje):
     estado["nivel_calor"] = estado_anterior.get("nivel_calor", 0)
     estado["nivel_umidade"] = estado_anterior.get("nivel_umidade", 0)
     for tipo in ("calor", "frio", "umidade"):
+        if estado_anterior.get(f"nivel_{tipo}", 0) > 0:
+            estado[f"data_ciclo_{tipo}"] = (
+                estado_anterior.get(f"data_ciclo_{tipo}") or estado_anterior.get("data")
+            )
         estado[f"ciclo_{tipo}"] = int(
             estado_anterior.get(f"ciclo_{tipo}", 0) or 0
         )
@@ -337,6 +362,11 @@ def preparar_dados_novo_dia(dados):
     rajada_atual = valor_float(dados.get("rajada"))
     rajada_max_nuvem = valor_float(dados.get("rajada_max"), rajada_atual)
     chuva_nuvem = max(valor_float(dados.get("chuva_hoje")), 0.0)
+    chuva_valida = (dados.get("validade_alertas") or {}).get("chuva", True)
+    if not chuva_valida:
+        # Uma falha do pluviômetro não é um reset do contador diário.
+        chuva_nuvem = valor_float(estado.get("chuva_ultima_nuvem"))
+        dados["chuva_hoje"] = chuva_nuvem
 
     if estado.get("data") != hoje:
         if estado.get("data"):
@@ -377,7 +407,7 @@ def preparar_dados_novo_dia(dados):
 
     if estado.get("aguardando_reset_chuva"):
         base = valor_float(estado.get("chuva_base_virada"))
-        if chuva_nuvem < base:
+        if chuva_nuvem < base or (chuva_valida and dados.get("chuva_zerou_hoje")):
             estado["aguardando_reset_chuva"] = False
             estado["chuva_base_virada"] = 0.0
             log("Reset diario da chuva acumulada confirmado pela estacao.")
@@ -564,6 +594,7 @@ def verificar_alertas(
     validade_alertas=None,
     chuva_leitura=None,
     dados_vento=None,
+    chuva_zerou_hoje=False,
 ):
     estado = carregar_estado()
     hoje = data_referencia or data_local()
@@ -577,6 +608,11 @@ def verificar_alertas(
         "uv": True,
     }
 
+    leitura = parse_datetime(ocorrido_em_local, assume_utc=False)
+    anterior = parse_datetime(estado.get("vento_ultima_leitura"), assume_utc=False)
+    if leitura and anterior and leitura - anterior > rain_event_alerts.LACUNA_MAXIMA:
+        estado["confirmacoes"] = {}
+
     # Mudança de dia: salva o resumo e inicia o novo dia preservando frio ativo.
     if estado.get("data") != hoje:
         if estado.get("data") != "":
@@ -586,7 +622,7 @@ def verificar_alertas(
         salvar_estado(estado)
 
     if validade.get("temperatura"):
-        atualizar_estado_rearme_frio(estado, temp)
+        atualizar_estado_rearme_frio(estado, temp, sensacao if validade.get("sensacao") else None)
     atualizar_rearme_condicoes_instantaneas(
         estado,
         temp,
@@ -608,67 +644,36 @@ def verificar_alertas(
         estado, "umidade", validade.get("umidade") and umidade <= config["umidade_1"]
     )
 
+    temperatura_valida = temp if validade.get("temperatura") else None
+    sensacao_valida = sensacao if validade.get("sensacao") else None
     if validade.get("temperatura") and temp >= config["calor_2"] and estado["nivel_calor"] < 2:
-        msg = f"🔥 *ALERTA CRÍTICO: Temperatura Muito Alta!*\nOs termômetros atingiram *{formatar_temperatura_alerta(temp)}*\nSensação térmica de *{formatar_temperatura_alerta(sensacao)}*.\nRisco iminente de insolação. Evite exposição ao sol!"
+        msg = mensagem_temperatura("🔥 *ALERTA DE CALOR EXTREMO*", temp, sensacao_valida, ocorrido_em_local)
         marcar_alerta_enviado(estado, "nivel_calor", 2, msg, valor=temp, unidade="°C", ocorrido_em_local=ocorrido_em_local)
 
     elif calor_confirmado and estado["nivel_calor"] < 1:
-        msg = f"🌡️ *ALERTA: Temperatura Alta!*\nRegistrados *{formatar_temperatura_alerta(temp)}*\nSensação térmica de *{formatar_temperatura_alerta(sensacao)}*.\nCalor forte na região."
+        msg = mensagem_temperatura("🌡️ *ALERTA DE CALOR*", temp, sensacao_valida, ocorrido_em_local)
         marcar_alerta_enviado(estado, "nivel_calor", 1, msg, valor=temp, unidade="°C", ocorrido_em_local=ocorrido_em_local)
 
+    nivel_frio = None
     if validade.get("temperatura") and temp <= config["frio_3"] and estado["nivel_frio"] < 3:
-        msg = mensagem_frio(
-            "🥶 *ALERTA MÁXIMO: Frio Congelante",
-            "Alto risco de geada!",
-            temp,
-            sensacao,
-            estado,
-        )
-        marcar_alerta_enviado(
-            estado,
-            "nivel_frio",
-            3,
-            msg,
-            {"frio_rearmado": False, "temp_max_apos_alerta_frio": temp},
-            valor=temp,
-            unidade="°C",
-            ocorrido_em_local=ocorrido_em_local,
-        )
-
+        nivel_frio, titulo = 3, "🥶 *ALERTA MÁXIMO — FRIO CONGELANTE*"
     elif validade.get("temperatura") and temp <= config["frio_2"] and estado["nivel_frio"] < 2:
-        msg = mensagem_frio(
-            "🧊 *ALERTA CRÍTICO: Frio Extremo",
-            "Proteja-se do frio.",
-            temp,
-            sensacao,
-            estado,
-        )
-        marcar_alerta_enviado(
-            estado,
-            "nivel_frio",
-            2,
-            msg,
-            {"frio_rearmado": False, "temp_max_apos_alerta_frio": temp},
-            valor=temp,
-            unidade="°C",
-            ocorrido_em_local=ocorrido_em_local,
-        )
-
+        nivel_frio, titulo = 2, "🧊 *ALERTA DE FRIO EXTREMO*"
     elif frio_confirmado and estado["nivel_frio"] < 1:
-        msg = mensagem_frio(
-            "❄️ *ALERTA: Temperatura Abaixou",
-            "Cuide-se e agasalhe-se.",
-            temp,
-            sensacao,
-            estado,
-        )
+        nivel_frio, titulo = 1, "❄️ *ALERTA DE FRIO*"
+
+    if nivel_frio:
+        msg = mensagem_temperatura(titulo, temperatura_valida, sensacao_valida, ocorrido_em_local)
+        valor_frio = temp
+        if nivel_frio == 1:
+            valor_frio = min(v for v in (temperatura_valida, sensacao_valida) if v is not None)
         marcar_alerta_enviado(
             estado,
             "nivel_frio",
-            1,
+            nivel_frio,
             msg,
-            {"frio_rearmado": False, "temp_max_apos_alerta_frio": temp},
-            valor=min(temp, sensacao),
+            {"frio_rearmado": False, "temp_max_apos_alerta_frio": temperatura_valida},
+            valor=valor_frio,
             unidade="°C",
             ocorrido_em_local=ocorrido_em_local,
         )
@@ -683,11 +688,15 @@ def verificar_alertas(
     )
 
     if validade.get("umidade") and umidade <= config["umidade_2"] and estado["nivel_umidade"] < 2:
-        msg = f"🆘 *ALERTA CRÍTICO: Umidade Muito Baixa!*\nAr extremamente seco, registrando apenas *{umidade}%*.\nGrave risco à saúde e alto potencial de incêndios."
+        msg = mensagem_registro(
+            "🆘 *ALERTA DE UMIDADE MUITO BAIXA*", f"umidade relativa do ar de *{umidade:g}%*", ocorrido_em_local
+        )
         marcar_alerta_enviado(estado, "nivel_umidade", 2, msg, valor=umidade, unidade="%", ocorrido_em_local=ocorrido_em_local)
 
     elif umidade_confirmada and estado["nivel_umidade"] < 1:
-        msg = f"💧 *ALERTA: Umidade Baixa!*\nO ar está seco, na faixa de *{umidade}%*."
+        msg = mensagem_registro(
+            "💧 *ALERTA DE UMIDADE BAIXA*", f"umidade relativa do ar de *{umidade:g}%*", ocorrido_em_local
+        )
         marcar_alerta_enviado(estado, "nivel_umidade", 1, msg, valor=umidade, unidade="%", ocorrido_em_local=ocorrido_em_local)
 
     rain_event_alerts.processar_leitura(
@@ -696,7 +705,13 @@ def verificar_alertas(
         ocorrido_em_local,
         limites_chuva(config),
         PUBLIC_BASE_URL,
+        reset_confirmado=chuva_zerou_hoje,
     )
+    if leitura:
+        estado["vento_ultima_leitura"] = leitura.isoformat()
+        estado["rajada_max_nuvem"] = rajada
+        salvar_estado(estado)
+
 
 def executar():
     log("🔄 Coletando dados da estação")
@@ -712,6 +727,13 @@ def executar():
                 "Leitura da estacao ja persistida; processamento duplicado ignorado "
                 f"(id={dados.get('leitura_bruta_id')})"
             )
+            return
+
+        leitura = parse_datetime(dados.get("station_data_hora_local"), assume_utc=False)
+        estado = carregar_estado()
+        anterior = parse_datetime(estado.get("vento_ultima_leitura"), assume_utc=False)
+        if leitura is None or (anterior and leitura <= anterior):
+            log("Leitura sem horário ou fora de ordem, ignorada no processamento de alertas.")
             return
 
         leitura_bruta_id = dados.get("leitura_bruta_id")
@@ -758,12 +780,8 @@ def executar():
             validade_alertas=dados.get("validade_alertas"),
             chuva_leitura=chuva_leitura,
             dados_vento=dados,
+            chuva_zerou_hoje=dados.get("chuva_zerou_hoje", False),
         )
-
-        estado = carregar_estado()
-        estado["vento_ultima_leitura"] = dados.get("station_data_hora_local")
-        estado["rajada_max_nuvem"] = rajada_corrigida
-        salvar_estado(estado)
 
     except Exception as e:
         log(f"❌ Erro {e}")

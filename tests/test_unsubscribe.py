@@ -186,7 +186,10 @@ class CancelamentoAlertasTest(unittest.TestCase):
         self.relogio.return_value += timedelta(hours=24)
         processar_pendencias()
         ultimo = self.link_enviado()
-        self.assertIn("excluído", self.envio.call_args.args[1])
+        for dia, envio in enumerate(self.envio.call_args_list, start=2):
+            self.assertIn(f"Link válido até {dia:02d}/01 às 10:00 (horário de Mato Grosso do Sul).",
+                          envio.args[1])
+        self.assertIn("excluído automaticamente em 04/01 às 10:00", self.envio.call_args.args[1])
         self.assertEqual(self.client.get(primeiro).status_code, 400)
         self.assertEqual(self.client.get(ultimo).status_code, 200)
         self.relogio.return_value += timedelta(hours=24)
@@ -213,10 +216,10 @@ class CancelamentoAlertasTest(unittest.TestCase):
         self.assertEqual(self.client.get(inicial).status_code, 400)
         self.assertEqual(self.client.get(self.link_enviado()).status_code, 200)
 
-    def test_janela_cuiaba_e_prazo_absoluto(self):
+    def test_janela_campo_grande_e_prazo_absoluto(self):
         self.iniciar_pendencia()
         from services.signup_reminders import processar_pendencias
-        self.relogio.return_value += timedelta(hours=32)  # 18h em Cuiabá
+        self.relogio.return_value += timedelta(hours=32)  # 18h em Campo Grande
         processar_pendencias()
         self.assertEqual(self.envio.call_count, 1)
         self.relogio.return_value += timedelta(hours=14)  # 8h

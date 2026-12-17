@@ -126,7 +126,7 @@ def avaliar_fila_whatsapp(conn, config):
         """
         SELECT COUNT(*)
         FROM alertas_fila
-        WHERE status = 'enviando'
+        WHERE status IN ('reservado', 'enviando')
         AND atualizado_em <= datetime('now', ?)
         """,
         (f"-{config['enviando_expirado_minutos']} minutes",),
@@ -140,6 +140,24 @@ def avaliar_fila_whatsapp(conn, config):
         LIMIT 1
         """
     ).fetchone()
+
+    incertos = conn.execute("SELECT COUNT(*) FROM alertas_fila WHERE status='incerto'").fetchone()[0]
+    if incertos:
+        problemas.append({
+            "codigo": "envios_incertos",
+            "titulo": "Envios sem confirmação",
+            "detalhe": f"{incertos} envio(s) aguardando conferência no painel administrativo.",
+        })
+    if database.tabela_existe(conn, "alertas_inclusoes"):
+        aguardando = conn.execute("""
+            SELECT COUNT(*) FROM alertas_inclusoes WHERE criado_em <= datetime('now', ?)
+        """, (f"-{config['fila_pendente_minutos']} minutes",)).fetchone()[0]
+        if aguardando:
+            problemas.append({
+                "codigo": "inclusoes_atrasadas",
+                "titulo": "Inclusões na fila atrasadas",
+                "detalhe": f"{aguardando} destinatário(s) aguardando nova tentativa de inclusão.",
+            })
 
     if pendente_antigo:
         idade = minutos_desde(pendente_antigo["criado_em"], assume_utc=True)

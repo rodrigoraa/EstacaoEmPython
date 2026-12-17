@@ -244,6 +244,11 @@
                     <h3 class="text-xs font-bold uppercase tracking-wider text-slate-400 mb-3 flex items-center gap-1.5">
                         <i class="fa-brands fa-whatsapp text-emerald-600"></i> Fila de Transmissão & Despacho
                     </h3>
+                    {% if saude_sistema.fila_incertos or saude_sistema.fila_inclusoes %}
+                    <a class="block mb-3 text-sm font-semibold text-amber-800 underline" href="{{ url_for('admin.admin', aba='envios') }}">
+                        {{ saude_sistema.fila_incertos }} envio(s) para conferir · {{ saude_sistema.fila_inclusoes }} inclusão(ões) em recuperação
+                    </a>
+                    {% endif %}
                     <div class="grid grid-cols-2 md:grid-cols-5 gap-3.5">
                         <div class="admin-metric">
                             <span>Fila pendente</span>
@@ -529,6 +534,7 @@
                         <option value="enfileirado" {% if filtros.filtro == 'enfileirado' %}selected{% endif %}>Enfileirado</option>
                         <option value="sem_destinatarios" {% if filtros.filtro == 'sem_destinatarios' %}selected{% endif %}>Sem destinatários</option>
                         <option value="concluido" {% if filtros.filtro == 'concluido' %}selected{% endif %}>Concluído</option>
+                        <option value="aguardando_conferencia" {% if filtros.filtro == 'aguardando_conferencia' %}selected{% endif %}>Aguardando conferência</option>
                         <option value="concluido_com_falhas" {% if filtros.filtro == 'concluido_com_falhas' %}selected{% endif %}>Com falhas</option>
                     </select>
                 </label>
@@ -610,6 +616,29 @@
         </section>
 
         {% elif aba_ativa == 'envios' %}
+        {% if incertos %}
+        <section class="admin-data-section bg-white border border-amber-200 rounded-2xl p-5 mb-5">
+            <h2 class="text-base font-bold text-slate-900">Envios para conferir</h2>
+            <p class="text-sm text-slate-600 mt-1">Confira a conversa no WhatsApp. Recoloque a mensagem na fila somente se ela não tiver sido enviada.</p>
+            {% for item in incertos %}
+            <details class="border-t border-slate-200 mt-3 pt-3 text-sm">
+                <summary class="cursor-pointer font-bold">#{{ item.id }} · {{ item.nome or 'Destinatário' }} · {{ item.telefone }}</summary>
+                <p class="text-amber-800 mt-2">{{ item.erro }}</p>
+                <p class="my-3 whitespace-pre-line break-words">{{ item.mensagem }}</p>
+                <div class="flex gap-3 flex-wrap">
+                {% for decisao, rotulo in [('enviado', 'Confirmar envio'), ('reenviar', 'Recolocar na fila')] %}
+                    <form method="POST" action="{{ url_for('admin.conferir_envio_admin', id=item.id) }}" data-confirm="{{ rotulo }} para {{ item.telefone }}?">
+                        <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+                        <input type="hidden" name="tentativas" value="{{ item.tentativas }}">
+                        <input type="hidden" name="decisao" value="{{ decisao }}">
+                        <button type="submit" class="rounded-lg border border-slate-300 px-3 py-2 font-semibold">{{ rotulo }}</button>
+                    </form>
+                {% endfor %}
+                </div>
+            </details>
+            {% endfor %}
+        </section>
+        {% endif %}
         <section class="admin-data-section bg-white border border-slate-200/90 rounded-2xl shadow-sm overflow-hidden">
             <div class="admin-section-heading">
                 <div>
@@ -632,6 +661,9 @@
                     <select name="filtro">
                         <option value="todos">Todos</option>
                         <option value="enviado" {% if filtros.filtro == 'enviado' %}selected{% endif %}>Enviado</option>
+                        <option value="incerto" {% if filtros.filtro == 'incerto' %}selected{% endif %}>Envio incerto</option>
+                        <option value="falha_inclusao" {% if filtros.filtro == 'falha_inclusao' %}selected{% endif %}>Falha de inclusão</option>
+                        <option value="reenfileirado" {% if filtros.filtro == 'reenfileirado' %}selected{% endif %}>Recolocado na fila</option>
                         <option value="falhou" {% if filtros.filtro == 'falhou' %}selected{% endif %}>Falhou</option>
                     </select>
                 </label>

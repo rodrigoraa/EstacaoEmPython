@@ -66,6 +66,10 @@ def verificar_prontidao_evolution():
     return False, "Instância WhatsApp ainda não está conectada"
 
 
+class EnvioIncerto(RuntimeError):
+    """A Evolution pode ter aceitado o envio antes de perdermos a resposta."""
+
+
 def enviar_whatsapp(numero, mensagem):
 
     config = obter_configuracao_evolution()
@@ -84,6 +88,8 @@ def enviar_whatsapp(numero, mensagem):
             url, json=payload, headers=headers, timeout=15, allow_redirects=False
         )
 
+    except requests.ReadTimeout:
+        raise EnvioIncerto("Tempo esgotado ao aguardar a resposta da Evolution API.") from None
     except requests.Timeout:
         raise RuntimeError("Timeout na Evolution API") from None
     except requests.ConnectionError:

@@ -14,10 +14,10 @@ load_dotenv(os.path.join(BASE_DIR, ".env"), encoding="utf-8")
 load_dotenv(encoding="utf-8")
 
 import database
-from services.alert_queue_service import atualizar_evento
+from services.alert_queue_service import atualizar_evento, motivo_nivel_superior, recuperar_inclusoes
 from services.signup_reminders import processar_pendencias
 from services.rain_event_alerts import motivo_substituicao
-from services.whatsapp_service import enviar_whatsapp, verificar_prontidao_evolution
+from services.whatsapp_service import EnvioIncerto, enviar_whatsapp, verificar_prontidao_evolution
 from time_utils import agora_utc, parse_datetime
 from config import env_int, nowcasting_config, numero_alerta_valido
 from logging_utils import configurar_logging, mascarar_nome, mascarar_telefone
@@ -26,7 +26,7 @@ from unsubscribe_tokens import telefone_com_codigo_pais
 
 INTERVALO_ENVIO_USUARIOS = env_int("INTERVALO_ENVIO_USUARIOS", 20)
 INTERVALO_SEM_FILA = env_int("INTERVALO_WHATSAPP_SEM_FILA", 5)
-ENVIANDO_EXPIRADO_MINUTOS = env_int("WHATSAPP_ENVIANDO_EXPIRADO_MINUTOS", 10)
+ENVIANDO_EXPIRADO_MINUTOS = max(1, env_int("WHATSAPP_ENVIANDO_EXPIRADO_MINUTOS", 10))
 WHATSAPP_WORKERS = max(1, env_int("WHATSAPP_WORKERS", 3))
 MAX_TENTATIVAS = max(1, env_int("WHATSAPP_MAX_TENTATIVAS", 4))
 ATRASOS_RETRY = (60, 300, 900, 1800)
@@ -48,13 +48,23 @@ def reivindicar_proximo_envio(conn, retry_failed=False):
     garantir_estruturas(conn)
     try:
         conn.execute("BEGIN IMMEDIATE")
+        recuperar_inclusoes(conn)
+        # O processo pode cair depois do aceite remoto e antes do commit local.
+        # Só reservas que ainda não iniciaram o envio podem ser repetidas.
+        expiracao = f"-{ENVIANDO_EXPIRADO_MINUTOS} minutes"
+        interrompidos = conn.execute("""
+            SELECT * FROM alertas_fila WHERE status = 'enviando'
+            AND atualizado_em <= datetime('now', ?) LIMIT 50
+        """, (expiracao,)).fetchall()
+        for item in interrompidos:
+            marcar_incerto(conn, item, "Envio interrompido sem confirmação local.")
         condicoes = [
             "(alertas_fila.status = 'pendente' AND (proxima_tentativa_em IS NULL "
             "OR proxima_tentativa_em <= CURRENT_TIMESTAMP))",
-            "(alertas_fila.status = 'enviando' "
+            "(alertas_fila.status = 'reservado' "
             "AND alertas_fila.atualizado_em <= datetime('now', ?))",
         ]
-        parametros = [f"-{ENVIANDO_EXPIRADO_MINUTOS} minutes"]
+        parametros = [expiracao]
         if retry_failed:
             condicoes.append(
                 "(alertas_fila.status = 'falhou' "
@@ -87,7 +97,7 @@ def reivindicar_proximo_envio(conn, retry_failed=False):
         conn.execute(
             """
             UPDATE alertas_fila
-            SET status = 'enviando',
+            SET status = 'reservado',
                 tentativas = COALESCE(tentativas, 0) + 1,
                 erro = NULL,
                 atualizado_em = CURRENT_TIMESTAMP
@@ -100,6 +110,26 @@ def reivindicar_proximo_envio(conn, retry_failed=False):
     except Exception:
         conn.rollback()
         raise
+
+
+def iniciar_transmissao(conn, item):
+    """Só o dono da tentativa atual pode atravessar a fronteira de envio."""
+    atualizado = conn.execute("""
+        UPDATE alertas_fila SET status='enviando', atualizado_em=CURRENT_TIMESTAMP
+        WHERE id=? AND status='reservado' AND tentativas=?
+    """, (item["id"], (item["tentativas"] or 0) + 1))
+    conn.commit()
+    return atualizado.rowcount == 1
+
+
+def marcar_incerto(conn, item, motivo):
+    alterado = conn.execute("""
+        UPDATE alertas_fila SET status='incerto', erro=?, atualizado_em=CURRENT_TIMESTAMP,
+            proxima_tentativa_em=NULL WHERE id=? AND status='enviando'
+    """, (motivo, item["id"]))
+    if alterado.rowcount:
+        registrar_envio_alerta(conn, item, "incerto", motivo)
+        atualizar_evento(conn, item["evento_id"])
 
 
 def registrar_envio_alerta(conn, item, status, erro=None):
@@ -163,7 +193,7 @@ def erro_e_permanente(erro):
 
 def marcar_falhou(conn, item, erro):
     registrar_envio_alerta(conn, item, "falhou", erro)
-    motivo = motivo_substituicao(conn, item["evento_id"])
+    motivo = motivo_substituicao(conn, item["evento_id"]) or motivo_nivel_superior(conn, item)
     if motivo:
         marcar_cancelado(conn, item, motivo)
         return
@@ -328,12 +358,15 @@ def processar_um_envio(retry_failed=False):
         if item:
             item = dict(item)
             motivo = (motivo_substituicao(conn, item["evento_id"])
+                      or motivo_nivel_superior(conn, item)
                       or revalidar_previsao_nowcasting(conn, item)
                       or revalidar_destinatario(conn, item))
             if motivo:
                 marcar_cancelado(conn, item, motivo)
                 log(f"Alerta cancelado na fila (id={item['id']}): {motivo}")
                 return "cancelado"
+            if not iniciar_transmissao(conn, item):
+                return None
     finally:
         conn.close()
 
@@ -342,6 +375,15 @@ def processar_um_envio(retry_failed=False):
 
     try:
         enviar_whatsapp(item["telefone"], item["mensagem"])
+    except EnvioIncerto as erro:
+        conn = database.get_db()
+        try:
+            marcar_incerto(conn, item, str(erro))
+            conn.commit()
+        finally:
+            conn.close()
+        log(f"Envio sem confirmação, aguardando conferência (id={item['id']}).")
+        return "incerto"
     except Exception as erro:
         conn = database.get_db()
         try:
@@ -379,7 +421,7 @@ def processar_fila(limite=None, intervalo=INTERVALO_ENVIO_USUARIOS, retry_failed
         processados += 1
         if resultado == "enviado":
             enviados += 1
-        elif resultado == "falhou":
+        elif resultado in ("falhou", "incerto"):
             falhas += 1
 
         if limite is None or processados < limite:

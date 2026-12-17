@@ -36,10 +36,10 @@ def health():
         fila = conn.execute(
             """
             SELECT COUNT(*) AS total,
-                   MIN(CASE WHEN status IN ('pendente', 'enviando') THEN criado_em END)
+                   MIN(CASE WHEN status IN ('pendente', 'reservado', 'enviando') THEN criado_em END)
                        AS mais_antigo
             FROM alertas_fila
-            WHERE status IN ('pendente', 'enviando')
+            WHERE status IN ('pendente', 'reservado', 'enviando')
             """
         ).fetchone()
 

@@ -181,6 +181,14 @@ Ative `TRUST_PROXY=true` somente quando a aplicação aceitar tráfego exclusiva
 
 Também permanecem os limites `ALERTA_CALOR_*`, `ALERTA_FRIO_*`, `ALERTA_VENTO_*`, `ALERTA_UMIDADE_*` e `ALERTA_CONFIRMACOES_NIVEL_1` já usados pelo updater.
 
+Calor, frio e umidade exigem duas leituras válidas consecutivas por limite, inclusive ao subir de nível. O nível 1 mantém o padrão de duas leituras configurável em `ALERTA_CONFIRMACOES_NIVEL_1`. Os níveis superiores sempre exigem duas. O sistema ignora registros repetidos ou fora de ordem. Uma leitura abaixo da gravidade exigida ou inválida para aquele limite interrompe sua contagem. Lacunas superiores a dez minutos reiniciam as contagens.
+
+O aviso usa o valor e o horário da leitura que confirma o nível. Enquanto um pico mais grave aguarda confirmação, o sistema evita divulgá-lo em um aviso inferior. Por exemplo, com 36 °C, 43 °C e 36 °C, o aviso de calor informa 36 °C na terceira leitura. O pico isolado não dispara calor extremo.
+
+Os três níveis de vento aguardam 1 minuto de observação por padrão (`ALERTA_VENTO_JANELA_MINUTOS=1`). Se a rajada atingir um nível superior durante a espera, o sistema reinicia a contagem para esse nível e descarta o aviso inferior em observação. Uma rajada maior no mesmo nível atualiza o pico sem reiniciar a contagem. A primeira leitura válida após o prazo permite enfileirar o aviso da maior rajada observada, mesmo se o vento já diminuiu.
+
+À meia-noite, a estação preserva a observação de vento em andamento, a última leitura e as confirmações de calor, frio e umidade. A data do pico identifica o aviso de vento, sem transferir a rajada para a máxima diária seguinte. O limite de dez minutos entre confirmações de temperatura e umidade continua valendo na virada do dia.
+
 Os avisos de vento usam o horário local da ocorrência. A rajada da leitura atual e as máximas registradas entre duas leituras consecutivas da estação (até 60 segundos entre registros) geram alertas normais. Uma máxima anterior à retomada da coleta gera um informativo com a classificação do vento. A espera na fila do WhatsApp não muda a mensagem.
 
 O horário da máxima vem de `lastData.hl.maxdailygust.ht` quando o valor `h` corresponde a `maxdailygust`, no mesmo dia local e até a hora da leitura. Sem horário confiável, o informativo omite a hora. A recuperação depende da máxima diária disponível na Ambient Weather e não reconstrói dias anteriores. A janela do nível 1 continua em três minutos por padrão. Os níveis 2 e 3 entram na fila imediatamente. Cada nível comunicado, inclusive por informativo, impede a repetição desse nível e dos inferiores no mesmo dia.
@@ -307,6 +315,8 @@ Estações com `DADOS_ESTAGNADOS` não fornecem confirmação regional, mesmo qu
 | `UNSUBSCRIBE_SECRET` | `SECRET_KEY` | não | segredo separado de cancelamento |
 | `UNSUBSCRIBE_TOKEN_MAX_AGE_DAYS` | `90` | não | validade do cancelamento |
 | `WHATSAPP_WORKERS` | `3` | não | consumidores concorrentes |
+| `INTERVALO_ENVIO_VENTO` | `10` | não | segundos de espera após um lote exclusivo de vento |
+| `INTERVALO_ENVIO_USUARIOS` | `20` | não | segundos de espera após os demais lotes, inclusive mistos |
 | `WHATSAPP_MAX_TENTATIVAS` | `4` | não | máximo de tentativas |
 
 Novos cadastros com WhatsApp entram como `pendente` e `receber_whatsapp=0`. O link `/c/<token>` usa 128 bits aleatórios. O banco guarda apenas o hash do token. Cada reenvio invalida o link anterior. Links assinados antigos continuam aceitos até expirarem ou serem substituídos. O cancelamento mantém a confirmação em duas etapas.
@@ -322,9 +332,13 @@ Cada processo valida apenas a configuração que utiliza; importar a aplicação
 
 ### Recuperação da fila de alertas
 
+O serviço escolhe a pausa pelo tipo dos envios tentados no lote, inclusive em caso de falha. Avisos de rajadas recuperadas também são do tipo vento. Se houver outro tipo ou um envio sem identificação, vale o intervalo geral. No modo sequencial, a regra se aplica a cada envio. A opção explícita `--intervalo` substitui os dois intervalos. Ao atualizar o servidor, confira se o serviço não força um intervalo único e se o ambiente não mantém `INTERVALO_ENVIO_USUARIOS=10`.
+
 Nos avisos de vento, calor, frio e umidade, o sistema grava cada falha de inclusão em `alertas_inclusoes` junto com o evento. A recuperação usa o destinatário, o telefone, o texto e a prioridade originais. Cada reserva de envio tenta recuperar até 50 inclusões vencidas. Se a falha persistir, a próxima tentativa ocorre após 1, 5, 15 e depois 30 minutos, repetindo o último intervalo. O histórico preserva a falha inicial. A etapa de envio ainda verifica o consentimento e se outro aviso substituiu aquele alerta. Chuva e radar preservam suas transações atômicas.
 
-Uma reserva interrompida antes do envio volta à fila após o prazo de `WHATSAPP_ENVIANDO_EXPIRADO_MINUTOS` (10 minutos por padrão). Se a transmissão já começou e o processo caiu, o worker marca o envio como incerto após esse prazo. A mesma proteção vale para registros antigos em `enviando`. O tempo esgotado ao ler a resposta da Evolution gera conferência imediata. O prazo se aplica à operação interrompida, sem expirar o alerta. Nem `--retry-failed` repete automaticamente um envio incerto.
+Falhas temporárias e respostas da Evolution que excedem o prazo de leitura voltam automaticamente ao fim da fila da mesma prioridade. Por padrão, são quatro tentativas no total, com esperas mínimas de 1, 5 e 15 minutos. Erros permanentes não geram nova tentativa. Se o provedor aceitou a mensagem antes da perda da resposta, o destinatário pode receber uma cópia.
+
+Uma reserva interrompida antes do envio volta à fila após o prazo de `WHATSAPP_ENVIANDO_EXPIRADO_MINUTOS` (10 minutos por padrão). Se a transmissão já começou e o processo caiu, o serviço registra a tentativa como incerta após esse prazo e aplica as mesmas esperas. Envios sem confirmação no limite de tentativas, registros legados sem contador e casos já marcados como `incerto` ficam para conferência manual.
 
 Em **Admin > Envios de alertas**, abra **Envios para conferir** e verifique a conversa no WhatsApp. Use **Confirmar envio** se a mensagem já aparece ou **Recolocar na fila** se ela faltou. O painel mostra até 20 casos por vez e registra cada decisão. Sem confirmação do provedor, o servidor sozinho não consegue provar se houve entrega. Outros erros de conexão e falhas HTTP temporárias continuam sujeitos a novas tentativas e podem causar duplicidade caso a mensagem tenha sido aceita.
 
@@ -484,7 +498,7 @@ O sender verifica a prontidão da Evolution antes de cada lote: a instância dev
 informar `open` em `/instance/connectionState/{instanceName}`. Enquanto a API
 estiver indisponível ou o WhatsApp conectando, o modo contínuo aguarda sem retirar
 mensagens da fila nem consumir tentativas. `--once` e `--limite` retornam código 1
-nessa condição para permitir nova execução após a recuperação. Falhas temporárias no POST seguem as retentativas existentes, com a exceção de respostas de leitura que excedem o prazo e exigem conferência.
+nessa condição para permitir nova execução após a recuperação. Falhas temporárias no POST e respostas que excedem o prazo de leitura seguem as regras de recuperação da fila.
 
 Da raiz, os entrypoints por módulo são:
 
@@ -701,8 +715,8 @@ Destinatários seguem exatamente o opt-in existente:
 `(ativo = 1 OR ativo IS NULL) AND receber_whatsapp = 1 AND
 (status_cadastro = 'ativo' OR status_cadastro IS NULL)`.
 Não há cadastro, reativação ou consentimento separado para radar.
-Saudação personalizada é acrescentada pela fila; local e link aparecem uma vez
-no texto preventivo. Mensagens são probabilísticas e não substituem avisos oficiais.
+Os alertas públicos do radar começam pelo título, sem saudação personalizada.
+O local e o link aparecem uma vez no rodapé. Mensagens são probabilísticas e não substituem avisos oficiais.
 
 | Intensidade | Nível público | Prioridade |
 | --- | --- | --- |

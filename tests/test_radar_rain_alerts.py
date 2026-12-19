@@ -141,7 +141,7 @@ class RadarRainAlertsTest(unittest.TestCase):
         self.assertEqual(result, "enviado")
         send.assert_called_once()
         self.assertIn("São José", send.call_args.args[1])
-        self.assertIn("Estimativa de entrada na área monitorada:", send.call_args.args[1])
+        self.assertIn("⏱️ Entrada na área monitorada: *em ", send.call_args.args[1])
 
     def test_centro_passando_ao_lado_com_chuva_atingindo_entrega(self):
         for index in range(5):

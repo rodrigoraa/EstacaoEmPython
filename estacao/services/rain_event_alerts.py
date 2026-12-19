@@ -6,6 +6,7 @@ from datetime import timedelta
 
 import database
 from services import alert_queue_service
+from services.alert_messages import rodape_alerta
 from time_utils import para_local
 
 
@@ -176,24 +177,24 @@ def montar_boletim(estado, horario, total_hoje, nivel, link):
     else:
         cabecalho = "🟢 *CHUVA ENCERRADA*"
         fim = para_local(estado["ultima_chuva_em"])
-        texto = "A estação confirmou uma hora sem chuva após esse evento."
+        texto = "✅ Sem chuva há pelo menos *1 hora*."
     minutos = int((fim - inicio).total_seconds() // 60)
     horas, resto = divmod(minutos, 60)
     duracao = f"{horas}h{resto:02d}" if horas else f"{minutos} min"
     if minutos == 0:
         duracao = "menos de 1 min"
 
-    linhas = [cabecalho, "", "📍 Distrito de São José • Vicentina/MS", ""]
+    linhas = [cabecalho, ""]
     if estado.get("nova_chuva") or inicio.date() != horario.date():
-        legenda = "na chuva atual" if nivel else "nesta chuva"
-        linhas.append(f"🌧️ *{volume} {legenda}*")
+        legenda = "Chuva atual" if nivel else "Total nesta chuva"
+        linhas.append(f"🌧️ {legenda}: *{volume}*")
         linhas.append(f"📊 Acumulado do dia: *{formatar_volume(total_hoje)}*")
     else:
-        linhas.append(f"🌧️ *{volume} acumulados*")
-    linhas.extend(["", f"🕐 Início: {formatar_hora(inicio, horario)}"])
+        linhas.append(f"🌧️ Acumulado: *{volume}*")
+    linhas.append(f"🕐 Início: *{formatar_hora(inicio, horario)}*")
     if not nivel:
-        linhas.append(f"🕐 Término: {formatar_hora(fim, horario)}")
-    linhas.extend([f"⏱️ Duração: {duracao}", "", texto, "", f"🔗 {link}"])
+        linhas.append(f"🕐 Término: *{formatar_hora(fim, horario)}*")
+    linhas.extend([f"⏱️ Duração: *{duracao}*", "", texto, "", rodape_alerta(link)])
     return "\n".join(linhas)
 
 
@@ -243,14 +244,15 @@ def enfileirar_informativo(conn, anterior, horario, volume, total_hoje, link):
     if anterior.date() != horario.date():
         # O contador diário não recupera o restante do dia anterior.
         anterior = horario.replace(hour=0, minute=0, second=0, microsecond=0)
-    quantidade = f"*{formatar_volume(volume)} de chuva*" if volume != total_hoje else "chuva"
-    mensagem = (
-        "🌧️ *INFORMATIVO METEOROLÓGICO*\n\n"
-        f"A estação meteorológica registrou {quantidade} entre {anterior:%Hh%M} e {horario:%Hh%M}.\n\n"
-        f"📊 *Acumulado total do dia: {formatar_volume(total_hoje)}*\n\n"
-        "📍 Distrito de São José – Vicentina/MS\n\n"
-        f"Para mais informações, acesse:\n{link}"
-    )
+    linhas = ["🌧️ *INFORMATIVO METEOROLÓGICO*", ""]
+    if volume != total_hoje:
+        linhas.append(f"🌧️ Chuva no período: *{formatar_volume(volume)}*")
+    linhas.extend([
+        f"🕐 Período: *{anterior:%Hh%M} a {horario:%Hh%M}*",
+        f"📊 Acumulado do dia: *{formatar_volume(total_hoje)}*",
+        "", rodape_alerta(link),
+    ])
+    mensagem = "\n".join(linhas)
     alert_queue_service.enfileirar_alerta(
         conn, mensagem,
         evento={

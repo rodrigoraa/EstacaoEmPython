@@ -31,7 +31,7 @@ class RadarAlertMessageTest(unittest.TestCase):
                                     projected_impact_eta_minutes=0)
                 self.assertIn("já está na área monitorada", text)
                 self.assertNotIn("se aproximando", text)
-                self.assertNotIn("Estimativa de entrada", text)
+                self.assertNotIn("⏱️ Entrada na área monitorada:", text)
                 self.assertNotIn("Estimativa de chegada", text)
                 self.assertNotIn("0 min", text)
                 self.assertIn("não confirma chuva no solo na estação", text)
@@ -58,7 +58,7 @@ class RadarAlertMessageTest(unittest.TestCase):
             for eta in (0.001, 0.2, 0.49, 0.5, 0.99):
                 with self.subTest(level=level, eta=eta):
                     text = self.message(alert_level=level, projected_impact_eta_minutes=eta)
-                    self.assertIn("Estimativa de entrada na área monitorada: menos de 1 min.", text)
+                    self.assertIn("⏱️ Entrada na área monitorada: *em menos de 1 min*", text)
                     self.assertNotIn("0 min", text)
                     self.assertNotIn("já está", text)
                     self.assertIn("não prevê a chegada exata da chuva à estação", text)
@@ -69,7 +69,7 @@ class RadarAlertMessageTest(unittest.TestCase):
                 with self.subTest(level=level, eta=eta):
                     text = self.message(alert_level=level, projected_impact_eta_minutes=eta)
                     self.assertIn("se aproximando", text)
-                    self.assertIn(f"Estimativa de entrada na área monitorada: aproximadamente {eta} min.", text)
+                    self.assertIn(f"⏱️ Entrada na área monitorada: *em cerca de {eta} min*", text)
                     self.assertIn("não prevê a chegada exata da chuva à estação", text)
                     self.assertIn("20 km da estação", text)
                     self.assertNotIn("99 min", text)
@@ -79,7 +79,7 @@ class RadarAlertMessageTest(unittest.TestCase):
             for level in self.levels:
                 with self.subTest(value=value, level=level):
                     text = self.message(alert_level=level, distance_km=value)
-                    self.assertIn("Distância da área de chuva à estação indisponível.", text)
+                    self.assertIn("Distância até a estação: *indisponível*", text)
                     self.assertNotIn("0 km", text)
                     self.assertNotIn("1 km", text)
                     self.assertNotIn("70 km", text)
@@ -99,8 +99,8 @@ class RadarAlertMessageTest(unittest.TestCase):
             for change in changes:
                 with self.subTest(level=level, change=change):
                     text = self.message(alert_level=level, **change)
-                    self.assertIn("Ainda não há estimativa confiável de entrada na área monitorada.", text)
-                    self.assertNotIn("Estimativa de entrada", text)
+                    self.assertIn("Entrada na área monitorada: *sem estimativa confiável*", text)
+                    self.assertNotIn("⏱️ Entrada na área monitorada: *em ", text)
                     self.assertNotIn("Estimativa de chegada", text)
                     self.assertNotIn("já está", text)
                     self.assertNotIn("se aproximando", text)

@@ -275,6 +275,54 @@ class AlertasWorkerTest(unittest.TestCase):
         self.updater.verificar_alertas(36.0, 36.0, 0, 0, 50, 0)
         self.assertEqual(len(mensagens), 1)
 
+    def test_pico_isolado_nao_vira_alerta_extremo_nem_aparece_no_aviso_comum(self):
+        os.environ["ALERTA_CONFIRMACOES_NIVEL_1"] = "2"
+        self.updater.STATE_FILE = str(Path(self.tmp.name) / "alert_state.json")
+        with mock.patch.object(self.updater, "enviar_alerta", return_value={"enfileirados": 1}) as enviar:
+            def medir(minuto, temp, umidade):
+                self.updater.verificar_alertas(
+                    temp, temp, 0, 0, umidade, 0, data_referencia="2026-07-19",
+                    ocorrido_em_local=f"2026-07-19T14:{minuto:02d}:00-04:00",
+                )
+
+            medir(0, 36, 28)
+            medir(1, 43, 17)
+            medir(1, 43, 17)
+            enviar.assert_not_called()
+            medir(2, 36, 28)
+            self.assertEqual([(c.kwargs["evento"]["nivel"], c.kwargs["evento"]["valor"])
+                              for c in enviar.call_args_list], [(1, 36), (1, 28)])
+            medir(3, 40, 20)
+            self.assertEqual(enviar.call_count, 2)
+            medir(4, 41, 18)
+            medir(5, 42, 17)
+            self.assertEqual([(c.kwargs["evento"]["nivel"], c.kwargs["evento"]["valor"])
+                              for c in enviar.call_args_list[2:]], [(2, 41), (2, 18)])
+
+    def test_frio_extremo_e_congelante_exigem_confirmacoes_independentes(self):
+        os.environ["ALERTA_CONFIRMACOES_NIVEL_1"] = "2"
+        self.updater.STATE_FILE = str(Path(self.tmp.name) / "alert_state.json")
+        with mock.patch.object(self.updater, "enviar_alerta", return_value={"enfileirados": 1}) as enviar:
+            def medir(minuto, temp, valida=True):
+                self.updater.verificar_alertas(
+                    temp, 0, 0, 0, 50, 0, data_referencia="2026-07-19",
+                    ocorrido_em_local=f"2026-07-19T05:{minuto:02d}:00-04:00",
+                    validade_alertas={"temperatura": valida, "sensacao": False},
+                )
+
+            medir(0, 5)
+            medir(1, 1, False)
+            medir(2, 4)
+            medir(3, 1)
+            enviar.assert_not_called()
+            medir(4, 5)
+            medir(5, 2)
+            medir(18, 1)
+            self.assertEqual(enviar.call_count, 1)
+            medir(19, 2)
+            self.assertEqual([(c.kwargs["evento"]["nivel"], c.kwargs["evento"]["valor"])
+                              for c in enviar.call_args_list], [(2, 5), (3, 2)])
+
     def test_campo_invalido_nao_gera_alerta_critico(self):
         self.updater.STATE_FILE = str(Path(self.tmp.name) / "alert_state.json")
         self.updater.log = lambda mensagem: None
@@ -337,8 +385,7 @@ class AlertasWorkerTest(unittest.TestCase):
 
         self.assertEqual(
             mensagens,
-            ["🌬️ *ALERTA DE VENTO FORTE*\n\nA estação meteorológica registrou uma rajada "
-             "de *46,2 km/h*."],
+            ["🌬️ *ALERTA DE VENTO FORTE*\n\n💨 Rajada: *46,2 km/h*"],
         )
         self.assertEqual(eventos[0]["valor"], 46.2)
         self.assertEqual(
@@ -348,12 +395,14 @@ class AlertasWorkerTest(unittest.TestCase):
         self.assertEqual(estado["nivel_vento"], 1)
         self.assertIsNone(estado["vento_observacao_inicio"])
 
-    def test_alerta_vento_forte_e_imediato_durante_observacao(self):
+    def test_vento_reinicia_minuto_apenas_ao_subir_de_nivel(self):
+        os.environ.pop("ALERTA_VENTO_JANELA_MINUTOS", None)
+        self.assertEqual(self.updater.configuracao_alertas()["vento_janela_minutos"], 1)
         self.updater.STATE_FILE = str(Path(self.tmp.name) / "alert_state.json")
         self.updater.log = lambda mensagem: None
         mensagens = []
         inicio = datetime(2026, 7, 19, 12, 0, tzinfo=timezone(timedelta(hours=-4)))
-        horarios = iter([inicio, inicio + timedelta(seconds=30)])
+        horarios = iter(inicio + timedelta(seconds=s) for s in (0, 30, 89, 90))
         self.updater.agora_local = lambda: next(horarios)
         self.updater.enviar_alerta = lambda mensagem, evento=None: mensagens.append(
             mensagem
@@ -363,12 +412,15 @@ class AlertasWorkerTest(unittest.TestCase):
             25, 25, 40.4, 0, 50, 0, data_referencia="2026-07-19"
         )
         self.updater.verificar_alertas(
-            25, 25, 72.0, 0, 50, 0, data_referencia="2026-07-19"
+            25, 25, 65.0, 0, 50, 0, data_referencia="2026-07-19"
         )
+        self.updater.verificar_alertas(25, 25, 72, 0, 50, 0, data_referencia="2026-07-19")
+        self.assertEqual(mensagens, [])
+        self.updater.verificar_alertas(25, 25, 12, 0, 50, 0, data_referencia="2026-07-19")
 
         self.assertEqual(
             mensagens,
-            ["🌪️ *ALERTA DE VENTO MUITO FORTE*\n\nA estação meteorológica registrou uma rajada de *72 km/h*."],
+            ["🌪️ *ALERTA DE VENTO MUITO FORTE*\n\n💨 Rajada: *72 km/h*"],
         )
         estado = self.updater.carregar_estado()
         self.assertEqual(estado["nivel_vento"], 2)
@@ -396,6 +448,41 @@ class AlertasWorkerTest(unittest.TestCase):
         self.assertEqual(estado["nivel_calor"], 1)
         self.updater.atualizar_rearme_condicoes_instantaneas(estado, 32.9, 50)
         self.assertEqual(estado["nivel_calor"], 0)
+
+    def test_confirmacoes_cruzam_meia_noite_sem_ignorar_lacunas(self):
+        self.updater.STATE_FILE = str(Path(self.tmp.name) / "alert_state.json")
+        os.environ["ALERTA_CONFIRMACOES_NIVEL_1"] = "2"
+        with mock.patch.object(self.updater, "enviar_alerta", return_value={"enfileirados": 1}) as enviar, \
+             mock.patch.object(self.updater, "salvar_resumo_diario_banco"):
+            def medir(dia, hora, temp, umidade):
+                instante = f"2026-07-{dia}T{hora}:00-04:00"
+                _, data = self.updater.preparar_dados_novo_dia({"station_data_hora_local": instante})
+                self.updater.verificar_alertas(temp, temp, 0, 0, umidade, 0,
+                    data_referencia=data, ocorrido_em_local=instante)
+
+            medir(19, "23:59", 41, 17)
+            medir(20, "00:00", 41, 17)
+            medir(20, "23:59", 4, 50)
+            medir(21, "00:00", 4, 50)
+            self.assertEqual([(c.kwargs["evento"]["tipo"], c.kwargs["evento"]["nivel"])
+                              for c in enviar.call_args_list], [("calor", 2), ("umidade", 2), ("frio", 2)])
+            medir(21, "23:59", 36, 28)
+            medir(22, "00:10", 36, 28)
+            self.assertEqual(enviar.call_count, 3)
+            medir(22, "00:11", 36, 28)
+            self.assertEqual(enviar.call_count, 5)
+
+    def test_pico_isolado_antes_da_meia_noite_nao_dispara_alerta(self):
+        self.updater.STATE_FILE = str(Path(self.tmp.name) / "alert_state.json")
+        os.environ["ALERTA_CONFIRMACOES_NIVEL_1"] = "2"
+        with mock.patch.object(self.updater, "enviar_alerta") as enviar, \
+             mock.patch.object(self.updater, "salvar_resumo_diario_banco"):
+            self.updater.verificar_alertas(43, 43, 0, 0, 16, 0, data_referencia="2026-07-19",
+                ocorrido_em_local="2026-07-19T23:59:00-04:00")
+            self.updater.verificar_alertas(26, 26, 0, 0, 55, 0, data_referencia="2026-07-20",
+                ocorrido_em_local="2026-07-20T00:00:00-04:00")
+            enviar.assert_not_called()
+            self.assertEqual(self.updater.carregar_estado()["confirmacoes"], {})
 
     def test_lacuna_reinicia_confirmacoes_de_calor_frio_e_umidade(self):
         self.updater.STATE_FILE = str(Path(self.tmp.name) / "alert_state.json")
@@ -430,6 +517,8 @@ class AlertasWorkerTest(unittest.TestCase):
             medir(15, 12)
             self.assertEqual(enviar.call_count, 1)
             medir(5, 4)
+            medir(5, 4)
+            medir(2, 1)
             medir(2, 1)
             medir(15, 15)
             medir(11, 11)
@@ -503,35 +592,39 @@ class AlertasWorkerTest(unittest.TestCase):
             conn.commit()
             for dia, temp in [("2026-07-19", 11), ("2026-07-20", 4)]:
                 self.updater.verificar_alertas(temp, temp, 0, 0, 50, 0, data_referencia=dia)
+            self.updater.verificar_alertas(4, 4, 0, 0, 50, 0, data_referencia="2026-07-20")
             self.assertEqual([r[0] for r in conn.execute("SELECT status FROM alertas_fila ORDER BY id")],
                              ["cancelado", "pendente"])
 
     def test_todos_recebem_o_registro_original_mesmo_apos_normalizacao(self):
         from workers import whatsapp_sender
+        os.environ.pop("ALERTA_CONFIRMACOES_NIVEL_1", None)
         self.updater.STATE_FILE = str(Path(self.tmp.name) / "alert_state.json")
         with closing(self.database.get_db()) as conn:
             conn.executemany("INSERT INTO usuarios (nome, telefone, receber_whatsapp) VALUES (?, ?, 1)",
                              [("Ana", "67999999991"), ("Bia", "67999999992")])
             conn.commit()
 
-        def medir(hora, temp, umidade):
+        def medir(hora, temp, umidade, minuto=7):
             self.updater.verificar_alertas(
                 temp, temp + 1, 0, 0, umidade, 0, data_referencia="2026-07-19",
-                ocorrido_em_local=f"2026-07-19T{hora:02d}:07:00-04:00",
+                ocorrido_em_local=f"2026-07-19T{hora:02d}:{minuto:02d}:00-04:00",
             )
 
         casos = [
-            (35, 55, "ALERTA DE CALOR", "uma temperatura de *35 °C*"),
-            (40, 55, "ALERTA DE CALOR EXTREMO", "uma temperatura de *40 °C*"),
-            (12, 55, "ALERTA DE FRIO", "uma temperatura de *12 °C*"),
-            (5, 55, "ALERTA DE FRIO EXTREMO", "uma temperatura de *5 °C*"),
-            (2, 55, "FRIO CONGELANTE", "uma temperatura de *2 °C*"),
-            (25, 30, "ALERTA DE UMIDADE BAIXA", "umidade relativa do ar de *30%*"),
-            (25, 20, "ALERTA DE UMIDADE MUITO BAIXA", "umidade relativa do ar de *20%*"),
+            (35, 55, "ALERTA DE CALOR", "🌡️ Temperatura: *35 °C*"),
+            (40, 55, "ALERTA DE CALOR EXTREMO", "🌡️ Temperatura: *40 °C*"),
+            (12, 55, "ALERTA DE FRIO", "🌡️ Temperatura: *12 °C*"),
+            (5, 55, "ALERTA DE FRIO EXTREMO", "🌡️ Temperatura: *5 °C*"),
+            (2, 55, "FRIO CONGELANTE", "🌡️ Temperatura: *2 °C*"),
+            (25, 30, "ALERTA DE UMIDADE BAIXA", "💧 Umidade relativa do ar: *30%*"),
+            (25, 20, "ALERTA DE UMIDADE MUITO BAIXA", "💧 Umidade relativa do ar: *20%*"),
         ]
         for i, (temp, umidade, titulo, registro) in enumerate(casos):
             hora = 6 + i * 2
             with self.subTest(titulo=titulo), mock.patch.object(whatsapp_sender, "enviar_whatsapp") as enviar:
+                medir(hora, temp, umidade, minuto=6)
+                self.assertIsNone(whatsapp_sender.processar_um_envio())
                 medir(hora, temp, umidade)
                 self.assertEqual(whatsapp_sender.processar_um_envio(), "enviado")
                 medir(hora + 1, 25, 55)
@@ -541,9 +634,15 @@ class AlertasWorkerTest(unittest.TestCase):
                 primeira, segunda = [c.args[1] for c in enviar.call_args_list]
                 self.assertEqual(primeira, segunda)
                 self.assertIn(titulo, primeira)
-                self.assertIn(f"A estação meteorológica registrou {registro} às *{hora:02d}h07*.", primeira)
-                self.assertIn("Distrito de São José – Vicentina/MS", primeira)
-                self.assertIn(self.updater.PUBLIC_BASE_URL, primeira)
+                self.assertIn(registro, primeira)
+                self.assertIn(f"\n🕐 Horário: *{hora:02d}h07*\n\n", primeira)
+                if temp != 25:
+                    icone = "🥵" if temp >= 35 else "🥶"
+                    self.assertIn(f"{icone} Sensação térmica: *{temp + 1} °C*\n", primeira)
+                self.assertTrue(primeira.endswith(
+                    "\n\n📍 Distrito de São José – Vicentina/MS\n\n"
+                    f"Para mais informações, acesse:\n{self.updater.PUBLIC_BASE_URL}"
+                ))
                 self.assertNotIn("19/07", primeira)
                 self.assertNotIn("ATENÇÃO,", primeira)
 
@@ -556,7 +655,7 @@ class AlertasWorkerTest(unittest.TestCase):
                 validade_alertas={"temperatura": False, "sensacao": True},
             )
             texto = enviar.call_args.args[0]
-            self.assertIn("registrou sensação térmica de *11 °C* às *13h00*.", texto)
+            self.assertIn("🥶 Sensação térmica: *11 °C*\n🕐 Horário: *13h00*", texto)
             self.assertNotIn("*0 °C*", texto)
             self.assertEqual(enviar.call_args.kwargs["evento"]["valor"], 11)
 
@@ -572,8 +671,8 @@ class AlertasWorkerTest(unittest.TestCase):
                 )
             enviar.assert_called_once()
             texto = enviar.call_args.args[0]
-            self.assertIn("registrou uma temperatura de *36 °C* às *14h11*.", texto)
-            self.assertNotIn("sensação", texto)
+            self.assertIn("🌡️ Temperatura: *36 °C*\n🕐 Horário: *14h11*", texto)
+            self.assertNotIn("Sensação", texto)
 
     def test_alerta_frio_rearmado_usa_mesma_mensagem_do_alerta_normal(self):
         self.updater.STATE_FILE = str(Path(self.tmp.name) / "alert_state.json")
@@ -593,7 +692,7 @@ class AlertasWorkerTest(unittest.TestCase):
         self.assertEqual(len(mensagens), 2)
         self.assertEqual(mensagens[0], mensagens[1])
         self.assertIn("ALERTA DE FRIO*", mensagens[0])
-        self.assertIn("registrou uma temperatura de *12 °C*", mensagens[0])
+        self.assertIn("🌡️ Temperatura: *12 °C*", mensagens[0])
         self.assertNotIn("novamente", mensagens[1])
         self.assertNotIn("subiu até", mensagens[1])
 
@@ -611,8 +710,8 @@ class AlertasWorkerTest(unittest.TestCase):
         self.updater.verificar_alertas(12.5, 12.4, 0, 0, 50, 0)
 
         self.assertEqual(len(mensagens), 1)
-        self.assertIn("registrou uma temperatura de *13 °C*", mensagens[0])
-        self.assertIn("A sensação térmica foi de *12 °C*", mensagens[0])
+        self.assertIn("🌡️ Temperatura: *13 °C*", mensagens[0])
+        self.assertIn("🥶 Sensação térmica: *12 °C*", mensagens[0])
         self.assertNotIn("12.5°C", mensagens[0])
         self.assertNotIn("12.4°C", mensagens[0])
 

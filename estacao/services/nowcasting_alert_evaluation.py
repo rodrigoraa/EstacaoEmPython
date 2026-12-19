@@ -1,6 +1,8 @@
 """Avaliação operacional e texto preventivo independentes do destinatário."""
 import math
 from datetime import timezone
+from config import public_base_url
+from services.alert_messages import rodape_alerta
 from services.nowcasting_service import chuva_local_atual, snapshot_operacionalmente_atual
 from services.preventive_alerts import decidir_alerta_preventivo, tracking_confirmado
 from time_utils import agora_utc, parse_datetime
@@ -83,39 +85,39 @@ def montar_mensagem_preventiva(snapshot):
     futura = projecao_confiavel and eta > 0
     nivel = alerta.get("alert_level")
     if nivel == "ALERTA":
-        titulo = "🔴 Atenção para possibilidade de chuva forte no Distrito de São José."
-        area = "Uma área de chuva intensa"
+        titulo = "🔴 *POSSIBILIDADE DE CHUVA FORTE*"
+        area = "Chuva intensa"
     elif nivel == "ATENCAO":
-        titulo = "⚠️ Atenção para possível chuva no Distrito de São José."
-        area = "Uma área de chuva com maior intensidade"
+        titulo = "⚠️ *ATENÇÃO | POSSIBILIDADE DE CHUVA*"
+        area = "Chuva de maior intensidade"
     else:
-        titulo = "🌧️ Possibilidade de chuva no Distrito de São José."
-        area = "Uma área de chuva"
+        titulo = "🌧️ *POSSIBILIDADE DE CHUVA*"
+        area = "Chuva"
     if presente:
-        corpo = f"{area} detectada pelo radar já está na área monitorada."
+        situacao = f"{area} já está na área monitorada"
     elif futura:
-        corpo = f"{area} detectada pelo radar está se aproximando da área monitorada."
+        situacao = f"{area} se aproximando da área monitorada"
     else:
-        corpo = f"{area} foi detectada pelo radar."
+        situacao = f"{area} detectada"
+
+    partes = [titulo, "", f"📡 Radar: *{situacao}*"]
     if distancia is None:
-        localizacao = "Distância da área de chuva à estação indisponível."
+        partes.append("📏 Distância até a estação: *indisponível*")
     elif distancia == 0:
-        localizacao = "A parte mais próxima da área de chuva detectada está sobre ou muito próxima da estação."
-    elif distancia < 1:
-        localizacao = "A parte mais próxima da área de chuva detectada está a menos de 1 km da estação."
+        partes.append("📏 Área de chuva: *sobre ou muito próxima da estação*")
     else:
-        localizacao = f"A parte mais próxima da área de chuva detectada está a aproximadamente {distancia:.0f} km da estação."
-    partes = [titulo, corpo, localizacao]
+        medida = "menos de 1 km" if distancia < 1 else f"cerca de {distancia:.0f} km"
+        partes.append(f"📏 Borda mais próxima: *{medida} da estação*")
     if presente:
-        partes.append("Isso não confirma chuva no solo na estação.")
+        partes.extend(["", "Isso não confirma chuva no solo na estação."])
     elif futura:
-        tempo = "menos de 1 min" if eta < 1 else f"aproximadamente {eta:.0f} min"
-        partes.append(f"Estimativa de entrada na área monitorada: {tempo}.")
-        partes.append("Essa estimativa não prevê a chegada exata da chuva à estação.")
+        tempo = "menos de 1 min" if eta < 1 else f"cerca de {eta:.0f} min"
+        partes.append(f"⏱️ Entrada na área monitorada: *em {tempo}*")
+        partes.extend(["", "Essa estimativa não prevê a chegada exata da chuva à estação."])
     else:
-        partes.append("Ainda não há estimativa confiável de entrada na área monitorada.")
-    partes.append("Para mais informações acesse:\nhttps://meteo.eesjv.com.br")
-    return "\n\n".join(partes)
+        partes.append("⏱️ Entrada na área monitorada: *sem estimativa confiável*")
+    partes.extend(["", rodape_alerta(public_base_url())])
+    return "\n".join(partes)
 
 
 def _medida_nao_negativa(valor):

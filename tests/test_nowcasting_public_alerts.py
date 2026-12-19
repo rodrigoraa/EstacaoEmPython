@@ -294,12 +294,13 @@ class PublicAlertsTest(unittest.TestCase):
                     self.assertEqual(msg.count("https://meteo.eesjv.com.br"), 1)
                     reliable = tracking and eta == 25 and quality in {"BOA", "MODERADA"}
                     self.assertEqual("se aproximando" in msg, reliable)
-                    self.assertEqual(msg.count("Estimativa de entrada na área monitorada:"), int(reliable))
+                    self.assertEqual(msg.count("⏱️ Entrada na área monitorada: *em "), int(reliable))
                     for term in ("eco", "refletividade", "cluster", "tracking", "célula", "maxcappi", "frame", "ee são josé", "escola estadual são josé", "vai chover"):
                         self.assertNotIn(term, msg.lower())
         self.confirmed_medium()
         msg = self.rows("alertas_fila")[0]["mensagem"]
-        self.assertTrue(msg.startswith("ATENÇÃO, Pessoa 0,\n"))
+        self.assertTrue(msg.startswith("🌧️ *POSSIBILIDADE DE CHUVA*\n"))
+        self.assertEqual({r["mensagem"] for r in self.rows("alertas_fila")}, {msg})
         self.assertEqual(msg.count("Distrito de São José"), 1)
         self.assertEqual(msg.count("https://meteo.eesjv.com.br"), 1)
 
@@ -316,8 +317,10 @@ class PublicAlertsTest(unittest.TestCase):
         self.assertEqual(len(self.rows("alertas_eventos")), 3)
         for row in self.rows("alertas_fila") + self.rows("alertas_eventos"):
             text = row["mensagem"]
+            self.assertNotIn("ATENÇÃO,", text)
+            self.assertNotIn("Pessoa ", text)
             self.assertIn("menos de 1 km da estação", text)
-            self.assertIn("Estimativa de entrada na área monitorada: menos de 1 min.", text)
+            self.assertIn("⏱️ Entrada na área monitorada: *em menos de 1 min*", text)
             self.assertNotIn("0 km", text)
             self.assertNotIn("0 min", text)
 
@@ -427,7 +430,7 @@ class PublicAlertsTest(unittest.TestCase):
         result = self.process(second, 5)
         self.assertEqual(result["enfileirados"], 2)
         self.assertEqual(result["state"]["highest_enqueued_severity"], 1)
-        self.assertIn("Estimativa de entrada na área monitorada: aproximadamente 25 min.", self.rows("alertas_fila")[0]["mensagem"])
+        self.assertIn("⏱️ Entrada na área monitorada: *em cerca de 25 min*", self.rows("alertas_fila")[0]["mensagem"])
 
     def test_high_very_high_antecipados_a_150_km(self):
         for i, intensity in enumerate(("HIGH", "VERY_HIGH")):

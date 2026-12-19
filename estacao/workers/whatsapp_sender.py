@@ -25,6 +25,7 @@ from unsubscribe_tokens import telefone_com_codigo_pais
 
 
 INTERVALO_ENVIO_USUARIOS = env_int("INTERVALO_ENVIO_USUARIOS", 20)
+INTERVALO_ENVIO_VENTO = env_int("INTERVALO_ENVIO_VENTO", 10)
 INTERVALO_SEM_FILA = env_int("INTERVALO_WHATSAPP_SEM_FILA", 5)
 ENVIANDO_EXPIRADO_MINUTOS = max(1, env_int("WHATSAPP_ENVIANDO_EXPIRADO_MINUTOS", 10))
 WHATSAPP_WORKERS = max(1, env_int("WHATSAPP_WORKERS", 3))
@@ -50,7 +51,7 @@ def reivindicar_proximo_envio(conn, retry_failed=False):
         conn.execute("BEGIN IMMEDIATE")
         recuperar_inclusoes(conn)
         # O processo pode cair depois do aceite remoto e antes do commit local.
-        # Só reservas que ainda não iniciaram o envio podem ser repetidas.
+        # Registre a incerteza antes de reagendar uma transmissão interrompida.
         expiracao = f"-{ENVIANDO_EXPIRADO_MINUTOS} minutes"
         interrompidos = conn.execute("""
             SELECT * FROM alertas_fila WHERE status = 'enviando'
@@ -84,7 +85,10 @@ def reivindicar_proximo_envio(conn, retry_failed=False):
             LEFT JOIN alertas_eventos evento
               ON evento.evento_id = alertas_fila.evento_id
             WHERE {" OR ".join(condicoes)}
-            ORDER BY COALESCE(prioridade, 50) DESC, alertas_fila.id
+            ORDER BY COALESCE(prioridade, 50) DESC,
+                     alertas_fila.atualizado_em,
+                     COALESCE(alertas_fila.tentativas, 0) > 0,
+                     alertas_fila.id
             LIMIT 1
             """,
             parametros,
@@ -122,14 +126,29 @@ def iniciar_transmissao(conn, item):
     return atualizado.rowcount == 1
 
 
+def reagendar(conn, item, erro, tentativas):
+    atraso = ATRASOS_RETRY[min(tentativas - 1, len(ATRASOS_RETRY) - 1)]
+    conn.execute("""
+        UPDATE alertas_fila
+        SET status = 'pendente', erro = ?, erro_permanente = 0,
+            proxima_tentativa_em = datetime('now', ?),
+            atualizado_em = CURRENT_TIMESTAMP
+        WHERE id = ?
+    """, (erro, f"+{atraso} seconds", item["id"]))
+
+
 def marcar_incerto(conn, item, motivo):
-    alterado = conn.execute("""
-        UPDATE alertas_fila SET status='incerto', erro=?, atualizado_em=CURRENT_TIMESTAMP,
-            proxima_tentativa_em=NULL WHERE id=? AND status='enviando'
-    """, (motivo, item["id"]))
-    if alterado.rowcount:
-        registrar_envio_alerta(conn, item, "incerto", motivo)
-        atualizar_evento(conn, item["evento_id"])
+    registrar_envio_alerta(conn, item, "incerto", motivo)
+    tentativas = int(item["tentativas"] or 0)
+    # Envios legados sem contador não devem disparar alertas antigos.
+    if 0 < tentativas < int(item["max_tentativas"] or MAX_TENTATIVAS):
+        reagendar(conn, item, motivo, tentativas)
+    else:
+        conn.execute("""
+            UPDATE alertas_fila SET status='incerto', erro=?, atualizado_em=CURRENT_TIMESTAMP,
+                proxima_tentativa_em=NULL WHERE id=?
+        """, (motivo, item["id"]))
+    atualizar_evento(conn, item["evento_id"])
 
 
 def registrar_envio_alerta(conn, item, status, erro=None):
@@ -211,17 +230,7 @@ def marcar_falhou(conn, item, erro):
             (erro, 1 if permanente else 0, item["id"]),
         )
     else:
-        atraso = ATRASOS_RETRY[min(tentativas - 1, len(ATRASOS_RETRY) - 1)]
-        conn.execute(
-            """
-            UPDATE alertas_fila
-            SET status = 'pendente', erro = ?, erro_permanente = 0,
-                proxima_tentativa_em = datetime('now', ?),
-                atualizado_em = CURRENT_TIMESTAMP
-            WHERE id = ?
-            """,
-            (erro, f"+{atraso} seconds", item["id"]),
-        )
+        reagendar(conn, item, erro, tentativas)
     atualizar_evento(conn, item["evento_id"])
     conn.commit()
 
@@ -254,7 +263,7 @@ def revalidar_previsao_nowcasting(conn, item, *, now=None):
             avaliar_alerta_preventivo_snapshot, montar_mensagem_preventiva,
         )
         from services.nowcasting_public_alerts import (
-            _aplicar_politica_publica, _mensagem_usuario, carregar_estado,
+            _aplicar_politica_publica, carregar_estado,
         )
         from services.preventive_alerts import ALERT_SEVERITY
 
@@ -301,9 +310,8 @@ def revalidar_previsao_nowcasting(conn, item, *, now=None):
             "eta_border_minutes": alerta.get("projected_impact_eta_minutes"),
             "eta_border_quality": "BOA" if alerta.get("trajectory_confidence") == "ALTA" else "MODERADA",
         }
-        item["mensagem"] = _mensagem_usuario(
-            {"nome": item["nome"]},
-            montar_mensagem_preventiva({**snapshot, "alerta_preventivo": alerta_atual}),
+        item["mensagem"] = montar_mensagem_preventiva(
+            {**snapshot, "alerta_preventivo": alerta_atual}
         )
         conn.execute("UPDATE alertas_fila SET mensagem=? WHERE id=?",
                      (item["mensagem"], item["id"]))
@@ -352,6 +360,11 @@ def revalidar_destinatario(conn, item):
 
 
 def processar_um_envio(retry_failed=False):
+    status, _ = _processar_envio_com_tipo(retry_failed)
+    return status
+
+
+def _processar_envio_com_tipo(retry_failed=False):
     conn = database.get_db()
     try:
         item = reivindicar_proximo_envio(conn, retry_failed=retry_failed)
@@ -364,40 +377,42 @@ def processar_um_envio(retry_failed=False):
             if motivo:
                 marcar_cancelado(conn, item, motivo)
                 log(f"Alerta cancelado na fila (id={item['id']}): {motivo}")
-                return "cancelado"
+                return "cancelado", None
             if not iniciar_transmissao(conn, item):
-                return None
+                return None, None
     finally:
         conn.close()
 
     if not item:
-        return None
+        return None, None
 
+    falha = None
     try:
         enviar_whatsapp(item["telefone"], item["mensagem"])
-    except EnvioIncerto as erro:
-        conn = database.get_db()
-        try:
-            marcar_incerto(conn, item, str(erro))
-            conn.commit()
-        finally:
-            conn.close()
-        log(f"Envio sem confirmação, aguardando conferência (id={item['id']}).")
-        return "incerto"
     except Exception as erro:
-        conn = database.get_db()
-        try:
-            marcar_falhou(conn, item, str(erro))
-        finally:
-            conn.close()
-        log(
-            "❌ Falha ao enviar alerta para "
-            f"{mascarar_nome(item['nome'])} ({mascarar_telefone(item['telefone'])}): {erro}"
-        )
-        return "falhou"
+        falha = erro
 
     conn = database.get_db()
     try:
+        # Uma resposta tardia não pode sobrescrever uma tentativa posterior.
+        conn.execute("BEGIN IMMEDIATE")
+        atual = conn.execute("""
+            SELECT * FROM alertas_fila WHERE id=? AND status='enviando' AND tentativas=?
+        """, (item["id"], (item["tentativas"] or 0) + 1)).fetchone()
+        if not atual:
+            return "incerto", item["evento_tipo"]
+        if isinstance(falha, EnvioIncerto):
+            marcar_incerto(conn, atual, str(falha))
+            conn.commit()
+            log(f"Envio sem confirmação (id={item['id']}).")
+            return "incerto", item["evento_tipo"]
+        if falha is not None:
+            marcar_falhou(conn, item, str(falha))
+            log(
+                "❌ Falha ao enviar alerta para "
+                f"{mascarar_nome(item['nome'])} ({mascarar_telefone(item['telefone'])}): {falha}"
+            )
+            return "falhou", item["evento_tipo"]
         marcar_enviado(conn, item)
     finally:
         conn.close()
@@ -405,16 +420,25 @@ def processar_um_envio(retry_failed=False):
         "✅ Alerta enviado para "
         f"{mascarar_nome(item['nome'])} ({mascarar_telefone(item['telefone'])})"
     )
-    return "enviado"
+    return "enviado", item["evento_tipo"]
 
 
-def processar_fila(limite=None, intervalo=INTERVALO_ENVIO_USUARIOS, retry_failed=False):
+def intervalo_do_lote(resultados, intervalo=None):
+    if intervalo is not None:
+        return intervalo
+    tipos = [tipo for status, tipo in resultados if status != "cancelado"]
+    if tipos and all(tipo == "vento" for tipo in tipos):
+        return INTERVALO_ENVIO_VENTO
+    return INTERVALO_ENVIO_USUARIOS
+
+
+def processar_fila(limite=None, intervalo=None, retry_failed=False):
     enviados = 0
     falhas = 0
     processados = 0
 
     while limite is None or processados < limite:
-        resultado = processar_um_envio(retry_failed=retry_failed)
+        resultado, tipo = _processar_envio_com_tipo(retry_failed)
         if resultado is None:
             break
 
@@ -425,23 +449,24 @@ def processar_fila(limite=None, intervalo=INTERVALO_ENVIO_USUARIOS, retry_failed
             falhas += 1
 
         if limite is None or processados < limite:
-            time.sleep(intervalo)
+            time.sleep(intervalo_do_lote([(resultado, tipo)], intervalo))
 
     return {"processados": processados, "enviados": enviados, "falhas": falhas}
 
 
-def processar_lote_paralelo(workers=WHATSAPP_WORKERS, retry_failed=False):
+def processar_lote_paralelo(workers=WHATSAPP_WORKERS, retry_failed=False, *, incluir_tipo=False):
     with ThreadPoolExecutor(max_workers=workers) as executor:
         resultados = list(
             executor.map(
-                lambda _: processar_um_envio(retry_failed=retry_failed),
+                lambda _: _processar_envio_com_tipo(retry_failed=retry_failed),
                 range(workers),
             )
         )
-    return [resultado for resultado in resultados if resultado is not None]
+    return [(status, tipo) if incluir_tipo else status
+            for status, tipo in resultados if status is not None]
 
 
-def rodar_continuamente(intervalo=INTERVALO_ENVIO_USUARIOS, retry_failed=False):
+def rodar_continuamente(intervalo=None, retry_failed=False):
     log("🚀 Worker de WhatsApp iniciado")
     ultimo_motivo = None
     proxima_verificacao = 0
@@ -462,11 +487,11 @@ def rodar_continuamente(intervalo=INTERVALO_ENVIO_USUARIOS, retry_failed=False):
         if ultimo_motivo is not None:
             log("Evolution pronta; retomando processamento da fila.")
         ultimo_motivo = None
-        resultados = processar_lote_paralelo(retry_failed=retry_failed)
+        resultados = processar_lote_paralelo(retry_failed=retry_failed, incluir_tipo=True)
         if not resultados:
             time.sleep(INTERVALO_SEM_FILA)
         else:
-            time.sleep(intervalo)
+            time.sleep(intervalo_do_lote(resultados, intervalo))
 
 
 def parse_args():
@@ -475,7 +500,7 @@ def parse_args():
     )
     parser.add_argument("--once", action="store_true", help="Processa apenas um envio pendente.")
     parser.add_argument("--limite", type=int, default=None, help="Processa ate N envios e encerra.")
-    parser.add_argument("--intervalo", type=int, default=INTERVALO_ENVIO_USUARIOS)
+    parser.add_argument("--intervalo", type=int, help="Substitui os intervalos de todos os tipos de alerta.")
     parser.add_argument(
         "--retry-failed", action="store_true",
         help="Retenta falhas temporarias que ainda nao atingiram o limite de tentativas.",

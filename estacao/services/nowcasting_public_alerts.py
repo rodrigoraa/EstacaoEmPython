@@ -152,12 +152,6 @@ def _atualizar_confirmacao_impacto(estado, avaliacao, snapshot, config):
     return count >= 2
 
 
-def _mensagem_usuario(usuario, mensagem):
-    # O texto preventivo já contém local e link; aqui só entra a saudação.
-    nome = (usuario["nome"] or "").strip()
-    return (f"ATENÇÃO, {nome},\n" if nome else "") + mensagem
-
-
 def _aplicar_politica_publica(avaliacao, snapshot, config, agora):
     """A urgência pública usa seu raio; todos os gates são compartilhados."""
     if (avaliacao.get("decision") or {}).get("radar_intensity") == "VERY_HIGH":
@@ -239,7 +233,7 @@ def processar_alerta_publico(snapshot, config, *, now=None):
                               ocorrido_em_local=iso_local(momento),
                               prioridade={1: 50, 2: 80, 3: 100}[severity])
                 resultado = enfileirar_alerta(conn, mensagem, evento,
-                                             montar_mensagem_alerta=_mensagem_usuario)
+                                             montar_mensagem_alerta=lambda _usuario, texto: texto)
                 # Mesmo sem destinatários, o nível é consumido; não há backfill.
                 estado.update(highest_enqueued_severity=severity,
                               last_enqueued_alert_level=decisao["alert_level"],

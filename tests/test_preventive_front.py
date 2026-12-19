@@ -189,9 +189,10 @@ class PreventiveFrontTest(unittest.TestCase):
                     self.assertNotIn(proibido.lower(), texto.lower())
                 self.assertIn("Distrito de São José", texto)
                 self.assertEqual("se aproximando" in texto, tracked)
-                self.assertEqual("Estimativa de entrada na área monitorada: aproximadamente 25 min." in texto, tracked)
+                self.assertEqual("⏱️ Entrada na área monitorada: *em cerca de 25 min*" in texto, tracked)
                 alerta["projected_impact_eta_minutes"] = None
-                self.assertNotIn("Estimativa", montar_mensagem_alerta_teste({"alerta_preventivo": alerta}))
+                self.assertIn("Entrada na área monitorada: *sem estimativa confiável*",
+                              montar_mensagem_alerta_teste({"alerta_preventivo": alerta}))
 
 
 if __name__ == "__main__":

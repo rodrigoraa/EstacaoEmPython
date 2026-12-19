@@ -210,7 +210,7 @@ class WhatsAppSenderTest(unittest.TestCase):
         self.assertEqual([tuple(r) for r in conn.execute("SELECT mensagem,status FROM alertas_fila ORDER BY id")],
                          [("Pendente", "enviado"), ("Legado", "incerto")])
 
-    def test_tempo_esgotado_aguardando_resposta_nao_dispara_nova_mensagem(self):
+    def test_tempo_esgotado_aguarda_prazo_e_reenvia_sem_admin(self):
         from services import whatsapp_service
         self.enfileirar([(1, "Ana", "5567999999991", "Aviso")])
         with mock.patch.object(whatsapp_service.requests, "post",
@@ -221,6 +221,41 @@ class WhatsAppSenderTest(unittest.TestCase):
         conn = self.abrir_banco()
         self.addCleanup(conn.close)
         self.assertNotIn("segredo", conn.execute("SELECT erro FROM alertas_fila").fetchone()[0])
+        self.assertEqual(conn.execute("SELECT status FROM alertas_fila").fetchone()[0], "pendente")
+        conn.execute("UPDATE alertas_fila SET proxima_tentativa_em=CURRENT_TIMESTAMP")
+        conn.commit()
+        with mock.patch.object(self.sender, "enviar_whatsapp") as enviar:
+            self.assertEqual(self.sender.processar_um_envio(), "enviado")
+            enviar.assert_called_once_with("5567999999991", "Aviso")
+
+    def test_falhas_voltam_ao_fim_da_mesma_prioridade(self):
+        for erro in (RuntimeError("HTTP 503"), self.sender.EnvioIncerto("sem resposta")):
+            with self.subTest(erro=erro):
+                self.enfileirar([(1, "Ana", "5567999999991", "A"), (2, "Bia", "5567999999992", "B")])
+                conn = self.abrir_banco()
+                self.addCleanup(conn.close)
+                with mock.patch.object(self.sender, "enviar_whatsapp", side_effect=[erro, None, None]) as enviar:
+                    self.sender.processar_um_envio()
+                    conn.execute("UPDATE alertas_fila SET proxima_tentativa_em=CURRENT_TIMESTAMP WHERE tentativas=1 AND status='pendente'")
+                    conn.commit()
+                    self.sender.processar_fila(intervalo=0)
+                    self.assertEqual([chamada.args[1] for chamada in enviar.call_args_list], ["A", "B", "A"])
+
+    def test_sem_confirmacao_no_limite_exige_conferencia(self):
+        self.enfileirar([(1, "Ana", "5567999999991", "Aviso")])
+        conn = self.abrir_banco()
+        self.addCleanup(conn.close)
+        conn.execute("UPDATE alertas_fila SET max_tentativas=2")
+        conn.commit()
+        with mock.patch.object(self.sender, "enviar_whatsapp", side_effect=self.sender.EnvioIncerto("sem resposta")) as enviar:
+            for _ in range(2):
+                self.assertEqual(self.sender.processar_um_envio(), "incerto")
+                conn.execute("UPDATE alertas_fila SET proxima_tentativa_em=CURRENT_TIMESTAMP WHERE status='pendente'")
+                conn.commit()
+            self.assertIsNone(self.sender.processar_um_envio(retry_failed=True))
+            self.assertEqual(enviar.call_count, 2)
+        self.assertEqual(tuple(conn.execute("SELECT status, tentativas, proxima_tentativa_em FROM alertas_fila").fetchone()),
+                         ("incerto", 2, None))
 
     def test_falha_total_reagenda_e_revalida_consentimento(self):
         from workers import updater
@@ -246,7 +281,7 @@ class WhatsAppSenderTest(unittest.TestCase):
             enviar.assert_not_called()
         self.assertEqual(conn.execute("SELECT status FROM alertas_eventos").fetchone()[0], "cancelado")
 
-    def test_queda_apos_aceite_nao_reenvia_mesmo_com_retry(self):
+    def test_queda_durante_envio_reagenda_sem_repetir_imediatamente(self):
         self.enfileirar([(1, "Ana", "5567999999991", "Aviso")])
         with mock.patch.object(self.sender, "enviar_whatsapp") as enviar:
             with mock.patch.object(self.sender, "marcar_enviado", side_effect=sqlite3.OperationalError("queda")):
@@ -259,8 +294,31 @@ class WhatsAppSenderTest(unittest.TestCase):
             self.assertIsNone(self.sender.processar_um_envio(retry_failed=True))
             self.assertIsNone(self.sender.processar_um_envio())
             enviar.assert_called_once()
-            self.assertEqual(conn.execute("SELECT status FROM alertas_fila").fetchone()[0], "incerto")
+            self.assertEqual(conn.execute("SELECT status FROM alertas_fila").fetchone()[0], "pendente")
             self.assertEqual(conn.execute("SELECT status FROM alertas_envios").fetchone()[0], "incerto")
+            conn.execute("UPDATE alertas_fila SET proxima_tentativa_em=CURRENT_TIMESTAMP")
+            conn.commit()
+            self.assertEqual(self.sender.processar_um_envio(), "enviado")
+            self.assertEqual(enviar.call_count, 2)
+
+    def test_resposta_atrasada_nao_sobrescreve_tentativa_seguinte(self):
+        self.enfileirar([(1, "Ana", "5567999999991", "Aviso")])
+        conn = self.abrir_banco()
+        self.addCleanup(conn.close)
+
+        def simular_outra_tentativa(numero, mensagem):
+            conn.execute("UPDATE alertas_fila SET atualizado_em=datetime('now', '-1 hour')")
+            conn.commit()
+            self.assertIsNone(self.sender.reivindicar_proximo_envio(conn))
+            conn.execute("UPDATE alertas_fila SET proxima_tentativa_em=CURRENT_TIMESTAMP")
+            conn.commit()
+            nova = self.sender.reivindicar_proximo_envio(conn)
+            self.assertTrue(self.sender.iniciar_transmissao(conn, nova))
+
+        with mock.patch.object(self.sender, "enviar_whatsapp", side_effect=simular_outra_tentativa):
+            self.assertEqual(self.sender.processar_um_envio(), "incerto")
+        fila = conn.execute("SELECT status, tentativas FROM alertas_fila").fetchone()
+        self.assertEqual(tuple(fila), ("enviando", 2))
 
     def test_reserva_interrompida_antes_do_envio_e_recuperada(self):
         self.enfileirar([(1, "Ana", "5567999999991", "Aviso")])
@@ -335,6 +393,41 @@ class WhatsAppSenderTest(unittest.TestCase):
         self.assertEqual(envio["status"], "enviado")
         self.assertEqual(envio["mensagem"], "Alerta de teste")
         self.assertIsNone(envio["erro"])
+
+    def enfileirar_tipos(self, tipos):
+        conn = self.abrir_banco()
+        self.addCleanup(conn.close)
+        for posicao, tipo in enumerate(tipos):
+            evento = f"teste-{posicao}-{tipo}" if tipo else None
+            if evento:
+                conn.execute("""INSERT OR IGNORE INTO alertas_eventos
+                    (evento_id, data_referencia, tipo, nivel) VALUES (?, '2026-12-19', ?, 1)""",
+                    (evento, tipo))
+            conn.execute("""INSERT INTO alertas_fila (telefone, mensagem, evento_id)
+                VALUES ('5567999999999', 'Alerta', ?)""", (evento,))
+        conn.commit()
+
+    def test_intervalo_continuo_so_acelera_lote_exclusivo_de_vento(self):
+        for tipos, espera in [(("vento",) * 3, 10), (("vento",), 10),
+                              (("vento", "chuva", "vento"), 20),
+                              (("calor", "frio", "umidade"), 20), ((None,), 20)]:
+            with self.subTest(tipos=tipos), \
+                 mock.patch.object(self.sender, "verificar_prontidao_evolution", return_value=(True, "")), \
+                 mock.patch.object(self.sender, "processar_pendencias"), \
+                 mock.patch.object(self.sender, "enviar_whatsapp") as enviar, \
+                 mock.patch.object(self.sender.time, "sleep", side_effect=InterruptedError) as pausa:
+                self.enfileirar_tipos(tipos)
+                with self.assertRaises(InterruptedError):
+                    self.sender.rodar_continuamente()
+                self.assertEqual(enviar.call_count, len(tipos))
+                pausa.assert_called_once_with(espera)
+
+    def test_intervalo_sequencial_por_tipo_inclusive_apos_falha(self):
+        self.enfileirar_tipos(["vento", "chuva", "calor"])
+        with mock.patch.object(self.sender, "enviar_whatsapp", side_effect=[RuntimeError("503"), None, None]), \
+             mock.patch.object(self.sender.time, "sleep") as pausa:
+            self.sender.processar_fila(limite=3)
+            self.assertEqual(pausa.call_args_list, [mock.call(10), mock.call(20)])
 
     def test_processa_fila_respeita_intervalo_entre_envios(self):
         self.enfileirar(
@@ -581,9 +674,10 @@ class WhatsAppSenderTest(unittest.TestCase):
             enviar.assert_called_once()
             numero, mensagem = enviar.call_args.args
             self.assertEqual(numero, "5567999999999")
-            self.assertTrue(mensagem.startswith("ATENÇÃO, Maria,\n"))
-            self.assertIn("Estimativa de entrada na área monitorada: aproximadamente 25 min.", mensagem)
-            self.assertNotIn("40 min.", mensagem)
+            self.assertTrue(mensagem.startswith("⚠️ *ATENÇÃO | POSSIBILIDADE DE CHUVA*\n"))
+            self.assertNotIn("Maria", mensagem)
+            self.assertIn("⏱️ Entrada na área monitorada: *em cerca de 25 min*", mensagem)
+            self.assertNotIn("40 min", mensagem)
         conn = self.abrir_banco()
         fila = conn.execute("SELECT mensagem FROM alertas_fila").fetchone()
         historico = conn.execute("SELECT mensagem FROM alertas_envios").fetchone()
@@ -593,7 +687,7 @@ class WhatsAppSenderTest(unittest.TestCase):
 
     def test_revalidacao_corrige_eta_zero_e_pequeno_antes_do_transporte(self):
         for eta, expected in ((0, "já está na área monitorada"),
-                              (0.2, "Estimativa de entrada na área monitorada: menos de 1 min.")):
+                              (0.2, "⏱️ Entrada na área monitorada: *em menos de 1 min*")):
             with self.subTest(eta=eta):
                 self.enfileirar_previsao()
                 snapshot = self.snapshot()

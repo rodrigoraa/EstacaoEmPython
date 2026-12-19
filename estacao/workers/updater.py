@@ -11,6 +11,7 @@ import json
 import acumulados
 import database
 from services import alert_queue_service, rain_event_alerts
+from services.alert_messages import rodape_alerta
 from acumulados import valor_float
 from persistence import salvar_historico_clima
 from time_utils import agora_local, data_local, para_local, parse_datetime
@@ -48,7 +49,7 @@ def configuracao_alertas():
         "vento_2": env_float("ALERTA_VENTO_NIVEL_2", 60),
         "vento_3": env_float("ALERTA_VENTO_NIVEL_3", 100),
         "vento_janela_minutos": max(
-            0, env_float("ALERTA_VENTO_JANELA_MINUTOS", 3)
+            0, env_float("ALERTA_VENTO_JANELA_MINUTOS", 1)
         ),
         "chuva_1": env_float("ALERTA_CHUVA_NIVEL_1", 30),
         "chuva_2": chuva_2,
@@ -84,10 +85,7 @@ def estado_alertas_padrao(data=""):
         "chuva_ultima_nuvem": 0.0,
         "aguardando_reset_vento": False,
         "vento_max_dia_anterior": 0.0,
-        "vento_observacao_inicio": None,
-        "vento_observacao_maxima": 0.0,
-        "vento_observacao_maxima_em": None,
-        "vento_observacao_retroativa": False,
+        **observacao_vento_vazia(),
         "vento_ultima_leitura": None,
         "aguardando_reset_chuva": False,
         "chuva_base_virada": 0.0,
@@ -157,24 +155,13 @@ def salvar_estado(estado):
 
 
 def montar_mensagem_alerta(usuario, mensagem):
-    link_meteo = f"{PUBLIC_BASE_URL}"
     nome_usuario = (usuario["nome"] or "").strip()
     saudacao = f"ATENÇÃO, {nome_usuario}," if nome_usuario else ""
-
-    return (
-        f"{saudacao}\n"
-        f"{mensagem}\n\n"
-        f"📍 _Vicentina MS - Distrito de São José_\n"
-        f" Para mais informações, acesse:\n"
-        f"{link_meteo}"
-    )
+    return montar_mensagem_estacao(usuario, f"{saudacao}\n{mensagem}")
 
 
 def montar_mensagem_estacao(_usuario, mensagem):
-    return (
-        f"{mensagem}\n\n📍 Distrito de São José – Vicentina/MS\n\n"
-        f"Para mais informações, acesse:\n{PUBLIC_BASE_URL}"
-    )
+    return f"{mensagem}\n\n{rodape_alerta(PUBLIC_BASE_URL)}"
 
 
 def enfileirar_alerta_usuario(conn, usuario, telefone, mensagem, evento_id=None, prioridade=50):
@@ -218,10 +205,11 @@ def marcar_alerta_enviado(
     unidade=None,
     ocorrido_em_local=None,
     fonte="ambientweather",
+    data_referencia=None,
 ):
     tipo = chave_nivel.replace("nivel_", "")
     ciclo = int(estado.get(f"ciclo_{tipo}", 0) or 0)
-    data_referencia = estado.get("data") or data_local()
+    data_referencia = data_referencia or estado.get("data") or data_local()
     # Uma escalada após a meia-noite pertence ao mesmo ciclo até o rearme.
     data_ciclo = data_referencia
     if estado.get(chave_nivel, 0) > 0:
@@ -299,26 +287,30 @@ def formatar_temperatura_alerta(valor):
 
 def mensagem_registro(titulo, registro, ocorrido_em_local):
     instante = para_local(ocorrido_em_local, assume_utc=False)
-    horario = ""
-    if instante:
-        preposicao = "à" if instante.hour == 1 else "às"
-        horario = f" {preposicao} *{instante:%Hh%M}*"
-    return f"{titulo}\n\nA estação meteorológica registrou {registro}{horario}."
+    horario = f"\n🕐 Horário: *{instante:%Hh%M}*" if instante else ""
+    return f"{titulo}\n\n{registro}{horario}"
 
 
-def mensagem_temperatura(titulo, temp, sensacao, ocorrido_em_local):
-    if temp is None:
-        registro = f"sensação térmica de *{formatar_temperatura_alerta(sensacao)}*"
-        return mensagem_registro(titulo, registro, ocorrido_em_local)
-    registro = f"uma temperatura de *{formatar_temperatura_alerta(temp)}*"
-    mensagem = mensagem_registro(titulo, registro, ocorrido_em_local)
+def mensagem_temperatura(titulo, temp, sensacao, ocorrido_em_local, *, frio=False):
+    campos = []
+    if temp is not None:
+        campos.append(f"🌡️ Temperatura: *{formatar_temperatura_alerta(temp)}*")
     if sensacao is not None:
-        mensagem += f"\nA sensação térmica foi de *{formatar_temperatura_alerta(sensacao)}*."
-    return mensagem
+        icone = "🥶" if frio else "🥵"
+        campos.append(f"{icone} Sensação térmica: *{formatar_temperatura_alerta(sensacao)}*")
+    return mensagem_registro(titulo, "\n".join(campos), ocorrido_em_local)
 
 
 def estado_alertas_novo_dia(estado_anterior, hoje):
     estado = estado_alertas_padrao(hoje)
+
+    # A sequência de leituras atravessa a meia-noite, mas as máximas diárias não.
+    estado["vento_ultima_leitura"] = estado_anterior.get("vento_ultima_leitura")
+    estado["confirmacoes"] = dict(estado_anterior.get("confirmacoes") or {})
+    if estado_anterior.get("vento_observacao_inicio"):
+        for chave, padrao in observacao_vento_vazia().items():
+            estado[chave] = estado_anterior.get(chave, padrao)
+        estado["vento_observacao_data"] = estado["vento_observacao_data"] or estado_anterior.get("data")
 
     # Condicoes instantaneas nao devem gerar outro alerta apenas porque a
     # data mudou. O nivel sera rearmado quando a condicao normalizar.
@@ -441,25 +433,56 @@ def atualizar_rearme_condicoes_instantaneas(
         salvar_estado(estado)
 
 
-def confirmar_nivel_1(estado, tipo, condicao):
-    confirmacoes = estado.setdefault("confirmacoes", {})
-    anterior = int(confirmacoes.get(tipo, 0) or 0)
-    necessarias = configuracao_alertas()["confirmacoes_nivel_1"]
-    atual = min(anterior + 1, necessarias) if condicao else 0
-    confirmacoes[tipo] = atual
-    if atual != anterior:
+def confirmar_niveis(estado, config, temp, sensacao, umidade):
+    """Conta cada limite separadamente e só anuncia o nível atual após confirmação."""
+    limites = {
+        "calor": (
+            temp is not None and temp >= config["calor_1"],
+            temp is not None and temp >= config["calor_2"],
+        ),
+        "frio": (
+            (temp is not None and temp <= config["frio_1"])
+            or (sensacao is not None and sensacao <= config["frio_1"]),
+            temp is not None and temp <= config["frio_2"],
+            temp is not None and temp <= config["frio_3"],
+        ),
+        "umidade": (
+            umidade is not None and umidade <= config["umidade_1"],
+            umidade is not None and umidade <= config["umidade_2"],
+        ),
+    }
+    anteriores = estado.get("confirmacoes", {})
+    contagens = {}
+    confirmados = {}
+    for tipo, condicoes in limites.items():
+        confirmado = 0
+        for nivel, atingido in enumerate(condicoes, start=1):
+            if not atingido:
+                continue
+            # Preserva as contagens de nível 1 já gravadas no banco.
+            chave = tipo if nivel == 1 else f"{tipo}_{nivel}"
+            necessarias = config["confirmacoes_nivel_1"] if nivel == 1 else 2
+            contagens[chave] = min(int(anteriores.get(chave, 0) or 0) + 1, necessarias)
+            # Um pico ainda não confirmado não deve aparecer em um aviso inferior.
+            confirmado = nivel if contagens[chave] >= necessarias else 0
+        confirmados[tipo] = confirmado
+    if contagens != anteriores:
+        estado["confirmacoes"] = contagens
         salvar_estado(estado)
-    return condicao and atual >= necessarias
+    return confirmados
 
 
-def limpar_observacao_vento(estado):
-    estado["vento_observacao_inicio"] = None
-    estado["vento_observacao_maxima"] = 0.0
-    estado["vento_observacao_maxima_em"] = None
-    estado["vento_observacao_retroativa"] = False
+def observacao_vento_vazia():
+    return {
+        "vento_observacao_inicio": None,
+        "vento_observacao_data": None,
+        "vento_observacao_maxima": 0.0,
+        "vento_observacao_maxima_em": None,
+        "vento_observacao_retroativa": False,
+    }
 
 
-def comunicar_vento(estado, nivel, rajada, horario, retrospectivo):
+def comunicar_vento(estado, nivel, rajada, horario, retrospectivo, nivel_atual):
     titulos = {
         1: "🌬️ *ALERTA DE VENTO FORTE*",
         2: "🌪️ *ALERTA DE VENTO MUITO FORTE*",
@@ -468,19 +491,22 @@ def comunicar_vento(estado, nivel, rajada, horario, retrospectivo):
     classes = {1: "Vento forte", 2: "Vento muito forte", 3: "Vento extremo"}
     titulo = "🌬️ *INFORMATIVO METEOROLÓGICO*" if retrospectivo else titulos[nivel]
     velocidade = f"{rajada:.1f}".removesuffix(".0").replace(".", ",")
-    descricao = "rajada de vento" if retrospectivo else "rajada"
-    partes = [titulo, f"A estação meteorológica registrou uma {descricao} de *{velocidade} km/h*."]
+    descricao = "Rajada de vento" if retrospectivo else "Rajada"
+    mensagem = mensagem_registro(
+        titulo, f"💨 {descricao}: *{velocidade} km/h*", horario if retrospectivo else None
+    )
     if retrospectivo:
-        instante = parse_datetime(horario, assume_utc=False)
-        if instante:
-            partes.append(f"🕐 Horário: {instante:%Hh%M}")
-        partes.append(f"📊 Classificação: {classes[nivel]}")
-    if marcar_alerta_enviado(
-        estado, "nivel_vento", nivel, "\n\n".join(partes),
+        mensagem += f"\n📊 Classificação: *{classes[nivel]}*"
+    data_pico = estado.get("vento_observacao_data") or estado["data"]
+    atualizacoes = observacao_vento_vazia()
+    if data_pico != estado["data"] and nivel_atual < nivel:
+        # Um pico de ontem não bloqueia um novo alerta de hoje.
+        atualizacoes.update(nivel_vento=0, data_ciclo_vento=None)
+    marcar_alerta_enviado(
+        estado, "nivel_vento", nivel, mensagem, atualizacoes,
         valor=rajada, unidade="km/h", ocorrido_em_local=horario,
-    ):
-        limpar_observacao_vento(estado)
-        salvar_estado(estado)
+        data_referencia=data_pico,
+    )
 
 
 def identificar_rajada(dados, rajada, anterior):
@@ -505,6 +531,13 @@ def identificar_rajada(dados, rajada, anterior):
     return pico, not ciclo_normal
 
 
+def nivel_da_rajada(rajada, config):
+    for nivel in (3, 2, 1):
+        if rajada >= config[f"vento_{nivel}"]:
+            return nivel
+    return 0
+
+
 def processar_alerta_vento(
     estado,
     rajada,
@@ -522,46 +555,29 @@ def processar_alerta_vento(
     if dados_vento is not None:
         ocorrido_em_local, retrospectivo = identificar_rajada(dados_vento, rajada, anterior)
 
-    for nivel in (3, 2):
-        if rajada >= config[f"vento_{nivel}"] and estado["nivel_vento"] < nivel:
-            comunicar_vento(estado, nivel, rajada, ocorrido_em_local, retrospectivo)
-            return
-
-    if estado["nivel_vento"] >= 1:
-        if estado.get("vento_observacao_inicio"):
-            limpar_observacao_vento(estado)
+    inicio = parse_datetime(estado.get("vento_observacao_inicio"), assume_utc=False)
+    maxima = valor_float(estado.get("vento_observacao_maxima")) if inicio else 0.0
+    nivel = nivel_da_rajada(max(rajada, maxima), config)
+    if nivel <= estado["nivel_vento"]:
+        if inicio:
+            estado.update(observacao_vento_vazia())
             salvar_estado(estado)
         return
 
-    if rajada < config["vento_1"]:
-        return
-
     agora = agora_local()
-    inicio = parse_datetime(
-        estado.get("vento_observacao_inicio"), assume_utc=False
-    )
-    alterado = False
-
-    if inicio is None:
-        inicio = agora
-        estado["vento_observacao_inicio"] = agora.replace(
-            microsecond=0
-        ).isoformat()
+    if inicio is None or rajada > maxima:
+        # Só a mudança de nível reinicia a espera. Picos da mesma faixa atualizam a máxima.
+        if inicio is None or nivel > nivel_da_rajada(maxima, config):
+            inicio = agora
+            estado["vento_observacao_inicio"] = inicio.isoformat()
+            log(
+                f"Vento nivel {nivel}; iniciando janela de observacao "
+                f"de {config['vento_janela_minutos']:g} minuto(s)."
+            )
         estado["vento_observacao_maxima"] = rajada
+        estado["vento_observacao_data"] = estado["data"]
         estado["vento_observacao_maxima_em"] = ocorrido_em_local
         estado["vento_observacao_retroativa"] = retrospectivo
-        alterado = True
-        log(
-            "Rajada acima do nivel 1; iniciando janela de observacao "
-            f"de {config['vento_janela_minutos']:g} minuto(s)."
-        )
-    elif rajada > valor_float(estado.get("vento_observacao_maxima")):
-        estado["vento_observacao_maxima"] = rajada
-        estado["vento_observacao_maxima_em"] = ocorrido_em_local
-        estado["vento_observacao_retroativa"] = retrospectivo
-        alterado = True
-
-    if alterado:
         salvar_estado(estado)
 
     segundos_observados = max(0.0, (agora - inicio).total_seconds())
@@ -574,11 +590,12 @@ def processar_alerta_vento(
     janela_interrompida = (
         anterior is not None and leitura is not None and segundos_necessarios > 0
         and (leitura - anterior).total_seconds() > segundos_necessarios
-        and retrospectivo
+        and (retrospectivo or estado.get("vento_observacao_data") != estado["data"])
     )
     comunicar_vento(
-        estado, 1, rajada_maxima, estado.get("vento_observacao_maxima_em"),
+        estado, nivel, rajada_maxima, estado.get("vento_observacao_maxima_em"),
         estado.get("vento_observacao_retroativa", False) or janela_interrompida,
+        nivel_da_rajada(rajada, config),
     )
 
 
@@ -610,6 +627,8 @@ def verificar_alertas(
 
     leitura = parse_datetime(ocorrido_em_local, assume_utc=False)
     anterior = parse_datetime(estado.get("vento_ultima_leitura"), assume_utc=False)
+    if leitura and anterior and leitura <= anterior:
+        return
     if leitura and anterior and leitura - anterior > rain_event_alerts.LACUNA_MAXIMA:
         estado["confirmacoes"] = {}
 
@@ -631,39 +650,30 @@ def verificar_alertas(
         umidade_valida=validade.get("umidade", False),
     )
 
-    calor_confirmado = confirmar_nivel_1(
-        estado, "calor", validade.get("temperatura") and temp >= config["calor_1"]
-    )
-    frio_confirmado = confirmar_nivel_1(
-        estado,
-        "frio",
-        (validade.get("temperatura") and temp <= config["frio_1"])
-        or (validade.get("sensacao") and sensacao <= config["frio_1"]),
-    )
-    umidade_confirmada = confirmar_nivel_1(
-        estado, "umidade", validade.get("umidade") and umidade <= config["umidade_1"]
-    )
-
     temperatura_valida = temp if validade.get("temperatura") else None
     sensacao_valida = sensacao if validade.get("sensacao") else None
-    if validade.get("temperatura") and temp >= config["calor_2"] and estado["nivel_calor"] < 2:
+    confirmados = confirmar_niveis(
+        estado, config, temperatura_valida, sensacao_valida,
+        umidade if validade.get("umidade") else None,
+    )
+    if confirmados["calor"] == 2 and estado["nivel_calor"] < 2:
         msg = mensagem_temperatura("🔥 *ALERTA DE CALOR EXTREMO*", temp, sensacao_valida, ocorrido_em_local)
         marcar_alerta_enviado(estado, "nivel_calor", 2, msg, valor=temp, unidade="°C", ocorrido_em_local=ocorrido_em_local)
 
-    elif calor_confirmado and estado["nivel_calor"] < 1:
+    elif confirmados["calor"] == 1 and estado["nivel_calor"] < 1:
         msg = mensagem_temperatura("🌡️ *ALERTA DE CALOR*", temp, sensacao_valida, ocorrido_em_local)
         marcar_alerta_enviado(estado, "nivel_calor", 1, msg, valor=temp, unidade="°C", ocorrido_em_local=ocorrido_em_local)
 
     nivel_frio = None
-    if validade.get("temperatura") and temp <= config["frio_3"] and estado["nivel_frio"] < 3:
+    if confirmados["frio"] == 3 and estado["nivel_frio"] < 3:
         nivel_frio, titulo = 3, "🥶 *ALERTA MÁXIMO — FRIO CONGELANTE*"
-    elif validade.get("temperatura") and temp <= config["frio_2"] and estado["nivel_frio"] < 2:
+    elif confirmados["frio"] == 2 and estado["nivel_frio"] < 2:
         nivel_frio, titulo = 2, "🧊 *ALERTA DE FRIO EXTREMO*"
-    elif frio_confirmado and estado["nivel_frio"] < 1:
+    elif confirmados["frio"] == 1 and estado["nivel_frio"] < 1:
         nivel_frio, titulo = 1, "❄️ *ALERTA DE FRIO*"
 
     if nivel_frio:
-        msg = mensagem_temperatura(titulo, temperatura_valida, sensacao_valida, ocorrido_em_local)
+        msg = mensagem_temperatura(titulo, temperatura_valida, sensacao_valida, ocorrido_em_local, frio=True)
         valor_frio = temp
         if nivel_frio == 1:
             valor_frio = min(v for v in (temperatura_valida, sensacao_valida) if v is not None)
@@ -687,15 +697,15 @@ def verificar_alertas(
         dados_vento,
     )
 
-    if validade.get("umidade") and umidade <= config["umidade_2"] and estado["nivel_umidade"] < 2:
+    if confirmados["umidade"] == 2 and estado["nivel_umidade"] < 2:
         msg = mensagem_registro(
-            "🆘 *ALERTA DE UMIDADE MUITO BAIXA*", f"umidade relativa do ar de *{umidade:g}%*", ocorrido_em_local
+            "🆘 *ALERTA DE UMIDADE MUITO BAIXA*", f"💧 Umidade relativa do ar: *{umidade:g}%*", ocorrido_em_local
         )
         marcar_alerta_enviado(estado, "nivel_umidade", 2, msg, valor=umidade, unidade="%", ocorrido_em_local=ocorrido_em_local)
 
-    elif umidade_confirmada and estado["nivel_umidade"] < 1:
+    elif confirmados["umidade"] == 1 and estado["nivel_umidade"] < 1:
         msg = mensagem_registro(
-            "💧 *ALERTA DE UMIDADE BAIXA*", f"umidade relativa do ar de *{umidade:g}%*", ocorrido_em_local
+            "💧 *ALERTA DE UMIDADE BAIXA*", f"💧 Umidade relativa do ar: *{umidade:g}%*", ocorrido_em_local
         )
         marcar_alerta_enviado(estado, "nivel_umidade", 1, msg, valor=umidade, unidade="%", ocorrido_em_local=ocorrido_em_local)
 

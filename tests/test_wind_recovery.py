@@ -79,7 +79,7 @@ class RecuperacaoVentoTest(unittest.TestCase):
         self.assertEqual([r["nivel"] for r in self.fila()], [2, 3])
         critica = self.fila()[1]["mensagem"]
         self.assertIn("ALERTA CRÍTICO — VENTO EXTREMO", critica)
-        self.assertIn("16h00", critica)
+        self.assertNotIn("16h00", critica)
         self.assertNotIn("Maria", critica)
         self.assertNotIn("17/12", critica)
 
@@ -104,7 +104,7 @@ class RecuperacaoVentoTest(unittest.TestCase):
         self.ler(1432, 40, 79, 1432)
         aviso, = self.fila()
         self.assertIn("ALERTA DE VENTO MUITO FORTE", aviso["mensagem"])
-        self.assertIn("14h32", aviso["mensagem"])
+        self.assertNotIn("14h32", aviso["mensagem"])
         self.assertNotIn("Maria", aviso["mensagem"])
         with patch.object(whatsapp_sender, "enviar_whatsapp") as enviar, \
              patch.object(whatsapp_sender, "agora_utc", return_value=self.base + timedelta(hours=18)):
@@ -119,7 +119,7 @@ class RecuperacaoVentoTest(unittest.TestCase):
         self.ler(1203, 9, 48, 1201)
         aviso, = self.fila()
         self.assertIn("ALERTA DE VENTO FORTE", aviso["mensagem"])
-        self.assertIn("12h01", aviso["mensagem"])
+        self.assertNotIn("12h01", aviso["mensagem"])
 
     def test_janela_retroativa_sem_horario_nao_usa_hora_da_retomada(self):
         self.ler(1000, 10, 15)
@@ -135,7 +135,7 @@ class RecuperacaoVentoTest(unittest.TestCase):
         self.ler(1500, 8, 47, 959)
         aviso, = self.fila()
         self.assertIn("INFORMATIVO", aviso["mensagem"])
-        self.assertIn("09h59", aviso["mensagem"])
+        self.assertIn("Horário: 09h59", aviso["mensagem"])
 
     def test_retorno_com_maxima_ja_comunicada_nao_repete(self):
         self.ler(959, 60, 60, 959)

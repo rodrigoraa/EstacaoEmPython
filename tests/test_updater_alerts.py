@@ -338,7 +338,7 @@ class AlertasWorkerTest(unittest.TestCase):
         self.assertEqual(
             mensagens,
             ["🌬️ *ALERTA DE VENTO FORTE*\n\nA estação meteorológica registrou uma rajada "
-             "de *46,2 km/h*.\n\n🕐 Horário: 12h01"],
+             "de *46,2 km/h*."],
         )
         self.assertEqual(eventos[0]["valor"], 46.2)
         self.assertEqual(

@@ -470,10 +470,10 @@ def comunicar_vento(estado, nivel, rajada, horario, retrospectivo):
     velocidade = f"{rajada:.1f}".removesuffix(".0").replace(".", ",")
     descricao = "rajada de vento" if retrospectivo else "rajada"
     partes = [titulo, f"A estação meteorológica registrou uma {descricao} de *{velocidade} km/h*."]
-    instante = parse_datetime(horario, assume_utc=False)
-    if instante:
-        partes.append(f"🕐 Horário: {instante:%Hh%M}")
     if retrospectivo:
+        instante = parse_datetime(horario, assume_utc=False)
+        if instante:
+            partes.append(f"🕐 Horário: {instante:%Hh%M}")
         partes.append(f"📊 Classificação: {classes[nivel]}")
     if marcar_alerta_enviado(
         estado, "nivel_vento", nivel, "\n\n".join(partes),
